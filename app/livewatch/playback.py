@@ -10,6 +10,7 @@ from .providers import _source_headers, validate_headers, validate_url
 from .recorder import Recorder
 from .media_options import select_stream
 from .wechat_media import WechatFlvRelay, needs_flv_relay
+from .network import direct_process_environment
 
 
 class Playback:
@@ -65,7 +66,7 @@ class Playback:
                 if session['normalize_flv']:
                     session['relay'] = WechatFlvRelay(session['url'], session['headers'])
                     args[args.index('-i')+1] = session['relay'].url
-                process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), env=direct_process_environment())
             except OSError:
                 if session['relay']:
                     session['relay'].close()

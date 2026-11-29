@@ -8,6 +8,7 @@ from .media_options import recording_directory
 from .recording_paths import safe_nickname, recording_room_directory, recording_output_path
 from .recording_ts import TransportStreamWriter
 from .wechat_media import WechatFlvRelay, needs_flv_relay
+from .network import direct_process_environment
 
 def safe_message(value, secrets=()):
     text=str(value)
@@ -224,7 +225,7 @@ class Recorder:
                 if needs_flv_relay(room,url):
                     relay=WechatFlvRelay(url,headers)
                     args[args.index('-i')+1]=relay.url
-                process=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0),shell=False)
+                process=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0),shell=False,env=direct_process_environment())
             except Exception:
                 if relay: relay.close()
                 if handle: handle.close()

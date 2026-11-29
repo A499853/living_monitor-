@@ -1,9 +1,14 @@
-/* Optional wx_channels_download global user script. Identity capture only. */
+/* Background Channels identity capture. No DOM, focus, or window changes. */
 (() => {
   'use strict';
   const endpoint = __LIVEWATCH_CAPTURE_ENDPOINT__;
-  if (typeof WXU === 'undefined' || typeof WXU.check_live_existing !== 'function') return;
-  let button;
+  const previous = window.__liveWatchCapture;
+  if (previous?.endpoint === endpoint) return;
+  if (previous?.stop) previous.stop();
+  const sessions = new Map();
+  let stopped = false, timer = null, wx = null, initializing = 0, busy = false;
+  const control = {endpoint, stop() {stopped = true; clearTimeout(timer);}};
+  window.__liveWatchCapture = control;
   function identifier(value) {
     // Never round uint64 identifiers through JavaScript Number.
     if (typeof value === 'string') return value;
@@ -11,7 +16,7 @@
     return '';
   }
   function current() {
-    const [error, profile, live] = WXU.check_live_existing({silence: true});
+    const [error, profile, live] = wx.check_live_existing({silence: true});
     if (error || !profile || !live || !live.liveInfo) return null;
     if (profile.objectDesc?.mediaType !== 9) return null;
     const contact = profile.contact || profile.anchorContact || {};
@@ -23,31 +28,55 @@
     if (profile.liveInfo?.liveId && identifier(profile.liveInfo.liveId) !== data.live_id) return null;
     return data.object_id && data.nonce_id && data.live_id ? data : null;
   }
-  function mount() {
-    if (!document.body || !current()) return;
-    if (button) return;
-    button = document.createElement('button');
-    button.textContent = '捕获到直播守望';
-    button.type = 'button';
-    Object.assign(button.style, {position: 'fixed', right: '18px', top: '80px',
-      zIndex: '2147483647', background: '#168653', color: '#fff', border: '0',
-      borderRadius: '6px', padding: '10px 14px', cursor: 'pointer', fontSize: '14px'});
-    button.onclick = async () => {
-      const payload = current();
-      if (!payload) { button.textContent = '请重新打开当前直播'; return; }
-      button.disabled = true;
-      try {
-        const [err] = await WXU.request({method: 'POST', url: endpoint, body: payload});
-        button.textContent = err ? '连接失败，点击重试' : '已捕获，请回直播守望加入监控';
-      } catch (_) {
-        button.textContent = '连接失败，点击重试';
-      } finally { button.disabled = false; }
-    };
-    document.body.append(button);
+  async function inspect() {
+    if (stopped || busy || !wx) return;
+    let payload;
+    try {payload = current();} catch (_) {return;}
+    if (!payload) return;
+    const key = JSON.stringify([payload.object_id, payload.live_id, payload.username]);
+    let state = sessions.get(key);
+    if (!state) {
+      state = {attempts: 0, done: false, retryAt: 0};
+      sessions.set(key, state);
+      if (sessions.size > 64) sessions.delete(sessions.keys().next().value);
+    }
+    if (state.done || state.attempts >= 4 || Date.now() < state.retryAt) return;
+    busy = true;
+    state.attempts += 1;
+    let timeout;
+    try {
+      const result = await Promise.race([
+        Promise.resolve().then(() => wx.request({method: 'POST', url: endpoint, body: payload})),
+        new Promise((_, reject) => {timeout = setTimeout(() => reject(new Error('capture deadline')), 8000);})
+      ]);
+      const [error, response] = result || [];
+      // WXU releases may return either the response envelope or its payload.
+      if (Array.isArray(result) && !error && (!response || response.code === undefined || response.code === 0)) state.done = true;
+    } catch (_) {
+      // Bounded retry only. The application reports its import/setup state.
+    } finally {
+      clearTimeout(timeout);
+      state.retryAt = Date.now() + [0, 2000, 5000, 10000, 30000][state.attempts];
+      busy = false;
+    }
   }
-  // Upstream stores the event data in its own listener; run after all handlers.
-  for (const name of ['onJoinLive', 'onFetchFeedProfile', 'onDOMContentLoaded']) {
-    if (typeof WXU[name] === 'function') WXU[name](() => setTimeout(mount, 0));
+  function tick() {
+    if (stopped) return;
+    if (!wx) {
+      if (typeof WXU !== 'undefined' && typeof WXU.check_live_existing === 'function' && typeof WXU.request === 'function') {
+        wx = WXU;
+        // Upstream updates its profile in its own handlers; read next turn.
+        for (const name of ['onJoinLive', 'onFetchFeedProfile', 'onDOMContentLoaded']) {
+          try {if (typeof wx[name] === 'function') wx[name](() => setTimeout(inspect, 0));} catch (_) {}
+        }
+      } else if (++initializing >= 60) {
+        control.stop();
+        return;
+      }
+    }
+    inspect();
+    timer = setTimeout(tick, wx ? 2000 : 1000);
   }
-  setTimeout(mount, 0);
+  window.addEventListener('pagehide', () => control.stop(), {once: true});
+  tick();
 })();

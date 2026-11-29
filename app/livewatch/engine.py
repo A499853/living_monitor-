@@ -108,6 +108,10 @@ class Engine:
             observed=previous.get('observed_started_at','') or (previous.get('live_started_at','') if migrated else '')
             self.states[rid]=dict(live_status='checking' if room['monitor_enabled'] else 'disabled',record_status='recorded' if previous.get('duration_seconds',0)>0 else 'idle',last_checked='',live_started_at=actual,observed_started_at=observed,started_at_source='' if migrated or created_time else previous.get('started_at_source',''),live_session_id=previous.get('live_session_id',''),avatar_url=previous.get('avatar_url',''),live_ended_at=previous.get('live_ended_at',''),duration_seconds=previous.get('duration_seconds',0),last_error='',resolved_stream_url='',stream_variants=[],resolved_room_input='',confirmed_live=previous.get('confirmed_live',None),retry_at=0,record_path=previous.get('record_path',''),record_headers={},source_identity=self._identity(room),source_room=dict(room),error_code='',error_diagnostic='',failure_count=0)
             self.states[rid]['platform_ended_at']=previous.get('platform_ended_at','')
+            from .wechat import validate_media_cache
+            cached=validate_media_cache(room,previous.get('wechat_media_cache')) if previous.get('confirmed_live') is True else None
+            if cached and cached['live_session_id']==self.states[rid]['live_session_id']:
+                self.states[rid]['_wechat_media_cache']=cached
             self.states[rid]['last_ended_session_id']=previous.get('last_ended_session_id','')
             self.states[rid]['record_options']=previous.get('record_options') if room['record_enabled'] and room['monitor_enabled'] else None
             self.states[rid]['record_deadline_at']=previous.get('record_deadline_at',0) if room['record_enabled'] and room['monitor_enabled'] else 0
@@ -385,11 +389,21 @@ class Engine:
         state=self._state(room)
         refresh=bool(state.pop('_source_refresh_requested',False))
         state['source_refreshing']=refresh
-        return dict(settings,_probe_deadline=deadline,_probe_budget_seconds=max(.01,min(MAX_CHECK_TIMEOUT_SECONDS,deadline-time.monotonic())),
+        options=dict(settings,_probe_deadline=deadline,_probe_budget_seconds=max(.01,min(MAX_CHECK_TIMEOUT_SECONDS,deadline-time.monotonic())),
                     _status_page_not_before=state.get('_status_page_not_before',0),
                     _status_page_requested=state.get('_status_page_requested',False),
                     _status_single_request=True,
                     _status_only=bool(settings.get('status_only_mode',True)) and not refresh)
+        if room.get('platform')=='wechat' and state.get('_wechat_media_cache'):
+            options['_wechat_media_cache']=dict(state['_wechat_media_cache'])
+            options['_wechat_recording_active']=self._wechat_recording_active(room,state)
+        return options
+
+    def _wechat_recording_active(self,room,state):
+        if state.get('confirmed_live') is not True or state.get('source_identity')!=self._identity(room): return False
+        status=self.recorder.status(room['id']) or {}
+        return bool(status.get('running') and status.get('has_media') and not status.get('stopping')
+                    and status.get('media_advancing') and time.monotonic()-status.get('last_progress',0)<3)
 
     def _tick_status(self,eligible,settings,now):
         """Each room owns one completion-to-start timer; no round barrier.
@@ -845,6 +859,12 @@ class Engine:
             if isinstance(avatar,str) and avatar.startswith(('http://','https://')):
                 state['avatar_url']=avatar
             state['source_room']=dict(room)
+            if (result.live is None and room.get('platform')=='wechat'
+                    and getattr(result,'error_code','') in ('wechat_bridge_unavailable','wechat_bridge_invalid_response','wechat_bridge_stale','wechat_media_unavailable')
+                    and self._wechat_recording_active(room,state)):
+                from .wechat import validate_media_cache, media_result
+                cached=validate_media_cache(room,state.get('_wechat_media_cache'))
+                if cached: result=media_result(cached,recording=True)
             if result.live is None:
                 self._handle_probe_error(room,state,result.message or '无法确认直播状态，请检查来源配置',getattr(result,'error_code',''),getattr(result,'retry_after',0),getattr(result,'diagnostic',''))
                 self._persist(rid,state)
@@ -906,6 +926,9 @@ class Engine:
             state['offline_checks']=0
             state.pop('_offline_recheck_at',None)
             state['status_note']=''
+            state['status_source']=getattr(result,'status_source','')
+            if state['status_source'].startswith('wechat.'):
+                state['status_note']=result.message
             state.pop('record_needs_source',None)
             state['last_checked']=at
             if state.get('failure_count',0):
@@ -917,6 +940,21 @@ class Engine:
             state['resolved_stream_url']=result.stream_url or ''
             state['record_headers']=dict(result.headers or {})
             state['stream_variants']=list(getattr(result,'stream_variants',[]) or [])
+            if room.get('platform')=='wechat':
+                from .wechat import bridge_identity, validate_media_cache
+                if result.live and getattr(result,'status_source','')=='wechat.joinLive' and result.stream_url:
+                    previous_cache=state.get('_wechat_media_cache') or {}
+                    cached=validate_media_cache(room,dict(identity=list(bridge_identity(room)),
+                        live_session_id=result.live_session_id,url=result.stream_url,headers=result.headers,
+                        live_started_at=result.live_started_at,started_at_source=result.started_at_source,
+                        **{key:previous_cache.get(key) if previous_cache.get('live_session_id')==result.live_session_id else None
+                           for key in ('media_timestamp','media_first_timestamp','media_first_audio_timestamp')}))
+                    if cached: state['_wechat_media_cache']=cached
+                elif result.live and state.get('_wechat_media_cache') and getattr(result,'media_timestamp',None) is not None:
+                    for key in ('media_timestamp','media_first_timestamp','media_first_audio_timestamp'):
+                        state['_wechat_media_cache'][key]=getattr(result,key,None)
+                elif result.live is False:
+                    state.pop('_wechat_media_cache',None)
             resolved=getattr(result,'resolved_room_input','')
             if resolved: state['resolved_room_input']=resolved
             actual=self._actual_time(getattr(result,'live_started_at',''))
@@ -984,6 +1022,8 @@ class Engine:
     def _persist(self,rid,state):
         payload={k:state[k] for k in ['confirmed_live','live_started_at','observed_started_at','started_at_source','live_session_id','avatar_url','live_ended_at','duration_seconds','record_path']}
         payload['runtime_version']=2
+        if state.get('_wechat_media_cache'):
+            payload['wechat_media_cache']=dict(state['_wechat_media_cache'])
         payload['platform_ended_at']=state.get('platform_ended_at','')
         payload['last_ended_session_id']=state.get('last_ended_session_id','')
         payload.update({key:state.get(key) for key in ('last_media_at','record_task_id','record_recovery_count')})
@@ -1420,6 +1460,8 @@ class Engine:
                     self._stop_record(room['id'],room)
                     self.store.close_session(state.get('source_room',room),now_iso(),reason='configuration_changed')
                     state.update(source_identity=identity,source_room=dict(room),resolved_stream_url='',stream_variants=[],resolved_room_input='',record_headers={},confirmed_live=None,live_status='checking',live_started_at='',observed_started_at='',started_at_source='',live_session_id='',avatar_url='',live_ended_at='',platform_ended_at='',offline_checks=0,status_note='',last_error='',error_code='',error_diagnostic='',failure_count=0,retry_at=0,duration_seconds=0,record_path='',record_status='idle')
+                    state.pop('_wechat_media_cache',None)
+                    state['status_source']=''
                     state.update(last_success_at='',last_attempt_at='',last_probe_latency_seconds=None,_last_success_monotonic=None)
                     state.update(detection_uncertain=True,last_check_finished_at='',last_actual_check_interval_seconds=None,monitor_recovering=False,check_started_at='',timeout_retry_step=0,timeout_retry_yield_count=0,timeout_retry_remaining=0)
                     state['last_ended_session_id']=''

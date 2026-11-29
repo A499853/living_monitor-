@@ -21,6 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from .auth import authorized_monitor_cookie
+from .network import direct_opener
 
 USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 MAX_BODY = 4 * 1024 * 1024
@@ -178,6 +179,10 @@ class ProbeResult:
     resolved_room_input: str = ''
     diagnostic: str = ''
     live_ended_at: str = ''
+    status_source: str = ''
+    media_timestamp: int | None = None
+    media_first_timestamp: int | None = None
+    media_first_audio_timestamp: int | None = None
 
 class ProbeError(ValueError):
     """Safe error message without URLs, headers or credentials."""
@@ -344,7 +349,7 @@ def _share_opener():
     # Public guest traffic only. This instance is never shared with any account
     # lookup or authorized monitor transport, even on same-host redirects.
     jar = http.cookiejar.CookieJar(policy=_PublicCookiePolicy())
-    return urllib.request.build_opener(_ShareRedirect(), _DeadlineHTTPHandler(),
+    return direct_opener(_ShareRedirect(), _DeadlineHTTPHandler(),
         _DeadlineHTTPSHandler(), _StripAnonymousInput(),
         urllib.request.HTTPCookieProcessor(jar), _IdentityGuard(anonymous=True, public_cookies=True))
 
@@ -454,7 +459,7 @@ class _MonitorIdentityGuard(urllib.request.BaseHandler):
 
 
 def _authorized_monitor_opener(cookie, room_id=''):
-    return urllib.request.build_opener(SafeRedirect(), _DeadlineHTTPHandler(),
+    return direct_opener(SafeRedirect(), _DeadlineHTTPHandler(),
         _DeadlineHTTPSHandler(), _MonitorIdentityGuard(authorized_monitor_cookie(cookie), room_id))
 
 
@@ -464,14 +469,14 @@ def _scope_monitor_room(opener, identifier):
 
 
 def _opener(account_lookup=False):
-    return urllib.request.build_opener(SafeRedirect(), _DeadlineHTTPHandler(), _DeadlineHTTPSHandler(), urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()), _IdentityGuard(account_lookup=account_lookup))
+    return direct_opener(SafeRedirect(), _DeadlineHTTPHandler(), _DeadlineHTTPSHandler(), urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()), _IdentityGuard(account_lookup=account_lookup))
 
 
 def _anonymous_opener():
     # This jar is newly created here and never shared with account lookup.
     # Session/account cookies are rejected at storage and request boundaries.
     jar = http.cookiejar.CookieJar(policy=_PublicCookiePolicy())
-    return urllib.request.build_opener(SafeRedirect(), _DeadlineHTTPHandler(), _DeadlineHTTPSHandler(), _StripAnonymousInput(), urllib.request.HTTPCookieProcessor(jar), _IdentityGuard(anonymous=True, public_cookies=True))
+    return direct_opener(SafeRedirect(), _DeadlineHTTPHandler(), _DeadlineHTTPSHandler(), _StripAnonymousInput(), urllib.request.HTTPCookieProcessor(jar), _IdentityGuard(anonymous=True, public_cookies=True))
 
 
 def _anonymous_result(result):

@@ -1,8 +1,8 @@
-"""Live WeChat Channels checks through a user-started local page bridge.
+"""Fresh official checks, with positive-only media evidence after page closure.
 
-The bridge executes joinLive again for every check. A captured URL or a saved
-response is never a status source. Session identifiers do not discover the next
-broadcast; a new capture must update them until account discovery is verified.
+A cached source never proves live by itself. Only newly advancing media for the
+previously confirmed, identity-bound session can maintain a live observation.
+Media failure is unknown; only the official API may confirm a broadcast ended.
 """
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ import re
 import time
 import urllib.parse
 import urllib.request
+import http.client
+import threading
 
 
 def _validate_base(base):
@@ -113,7 +115,7 @@ def bridge_status(api_base):
         _PROBE_CONTEXT.deadline = previous
 
 
-def check_bridge(room, settings):
+def _check_official(room, settings):
     """Execute one local joinLive request and return a tri-state ProbeResult.
 
     ProviderRegistry owns the deadline context. No media is fetched, even for
@@ -170,7 +172,7 @@ def check_bridge(room, settings):
     started_seconds = _seconds(info.get('startTime'))
     started = _platform_time(started_seconds) if started_seconds is not None else ''
     ended = _platform_time(ended_seconds) if ended_seconds else ''
-    metadata = dict(live_session_id=config['live_id'], live_started_at=started,
+    metadata = dict(live_session_id=config['live_id'], live_started_at=started, status_source='wechat.joinLive',
                     started_at_source='wechat.joinLive.startTime' if started else '')
     if type(status) is not int:
         return unknown('微信视频号直播状态字段无效，暂不能判断。')
@@ -201,3 +203,192 @@ def check_bridge(room, settings):
                  'url': stream, 'source_key': 'wechat_bridge'}] if stream else []
     message = '已重新查询本场直播；下一场需重新捕获。' if stream else '本场已开播，但未返回可用直播源；下一场需重新捕获。'
     return ProbeResult(live, stream_url=stream, headers=headers, stream_variants=variants, message=message, **metadata)
+
+
+def validate_media_cache(room, cache):
+    """Reject saved media from another account, scene, endpoint, or session."""
+    from .providers import validate_url, validate_headers
+    try:
+        config = validate_bridge(room.get('transfer_options', {}).get('wechat_bridge'))
+        if (not isinstance(cache, dict) or cache.get('identity') != list(bridge_identity(room))
+                or cache.get('live_session_id') != config['live_id']):
+            return None
+        url = validate_url(cache.get('url', ''))
+        if not urllib.parse.urlsplit(url).path.lower().endswith('.flv'):
+            return None
+        headers = validate_headers(cache.get('headers') or {})
+        cursors = {key: cache.get(key) for key in ('media_timestamp', 'media_first_timestamp', 'media_first_audio_timestamp')}
+        if any(value is not None and (type(value) is not int or not 0 <= value <= 0xffffffff) for value in cursors.values()):
+            return None
+        return dict(identity=list(bridge_identity(room)), live_session_id=config['live_id'],
+                    url=url, headers=headers, **cursors,
+                    live_started_at=str(cache.get('live_started_at') or '')[:80],
+                    started_at_source=str(cache.get('started_at_source') or '')[:160])
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def media_result(cache, *, recording=False, timestamps=None):
+    from .providers import ProbeResult
+    return ProbeResult(True, stream_url=cache['url'], headers=cache['headers'],
+        live_session_id=cache['live_session_id'], live_started_at=cache['live_started_at'],
+        started_at_source=cache['started_at_source'],
+        stream_variants=[{'quality': 'unknown', 'label': '视频号本场直播源', 'protocol': 'flv',
+                          'url': cache['url'], 'source_key': 'wechat_bridge'}],
+        status_source='wechat.recording' if recording else 'wechat.media', **(timestamps or {}),
+        message='微信页面状态暂不可用；本场音视频仍在传输，继续监控录制。下播须由平台状态确认。')
+
+
+def _probe_media(cache):
+    """Read bounded FLV tags, never treat an HTTP success or header as live.
+
+    Require actual video and audio packets spanning at least 500 ms, received
+    across real elapsed time, and advancement beyond the previous observation.
+    Reject finite files, repeated prefixes and all ambiguous failures. CDN
+    redirects share the deadline and may not carry authentication across hosts.
+    """
+    from .providers import (_DeadlineHTTPHandler, _DeadlineHTTPSHandler, _PROBE_CONTEXT,
+                            _remaining_probe_time, USER_AGENT, SafeRedirect)
+    class MediaRedirect(SafeRedirect):
+        max_redirections = 3
+        max_repeats = 1
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), MediaRedirect(),
+                                        _DeadlineHTTPHandler(), _DeadlineHTTPSHandler())
+    previous_watchdogs = getattr(_PROBE_CONTEXT, 'watchdogs', None)
+    watchdogs = _PROBE_CONTEXT.watchdogs = []
+    response = None
+    media_timer = None
+    received = 0
+    limit = 2 * 1024 * 1024
+    started = time.monotonic()
+
+    def read(size):
+        nonlocal received
+        if size < 0 or received + size > limit:
+            raise ValueError('media byte budget exhausted')
+        result = bytearray()
+        while len(result) < size:
+            _remaining_probe_time()
+            data = response.read1(min(32768, size - len(result)))
+            _remaining_probe_time()
+            if not data:
+                raise ValueError('media ended without a platform end status')
+            received += len(data)
+            result.extend(data)
+        return bytes(result)
+
+    try:
+        request = urllib.request.Request(cache['url'], headers={'User-Agent': USER_AGENT,
+            'Accept-Encoding': 'identity', 'Cache-Control': 'no-cache'} | cache['headers'])
+        response = opener.open(request, timeout=_remaining_probe_time())
+        upstream = response.fp.raw._sock
+        # Windows buffered socket readers can retain a makefile reference after
+        # normal close(). Interrupt a slow-drip read at the absolute deadline.
+        media_timer = threading.Timer(_remaining_probe_time(), upstream._real_close)
+        media_timer.daemon = True
+        media_timer.start()
+        if response.status != 200 or response.headers.get('Content-Length') is not None:
+            return None
+        header = read(9)
+        offset = int.from_bytes(header[5:9], 'big')
+        if header[:4] != b'FLV\x01' or not 9 <= offset <= 65536:
+            return None
+        read(offset - 9 + 4)
+        clocks = {8: [], 9: []}
+        paced_sample = None
+        for _ in range(2048):
+            tag = read(11)
+            size = int.from_bytes(tag[1:4], 'big')
+            payload = read(size)
+            if int.from_bytes(read(4), 'big') != size + 11:
+                return None
+            timestamp = (tag[7] << 24) | int.from_bytes(tag[4:7], 'big')
+            kind = tag[0]
+            if kind == 9 and len(payload) > 16:
+                video = ((payload[0] & 0x80 and payload[0] & 15 in (1, 3)
+                          and payload[1:5] in (b'hvc1', b'av01', b'vp09'))
+                         or (not payload[0] & 0x80 and payload[0] & 15 in (7, 12) and payload[1] == 1))
+                if video: clocks[9].append(timestamp)
+            elif kind == 8 and len(payload) > 4 and payload[0] >> 4 == 10 and payload[1] == 1:
+                clocks[8].append(timestamp)
+            if all(len(values) >= 2 for values in clocks.values()):
+                video = clocks[9]
+                advance = (video[-1] - video[0]) & 0xffffffff
+                audio_advance = (clocks[8][-1] - clocks[8][0]) & 0xffffffff
+                prior = cache.get('media_timestamp')
+                newer = prior is None or 100 <= (video[-1] - prior) & 0xffffffff < 0x80000000
+                # Advancing farther into the same cached prefix is not a new
+                # live observation. The connection's *first* media window must
+                # move forward for both tracks, not only its last packet.
+                first_video = cache.get('media_first_timestamp')
+                first_audio = cache.get('media_first_audio_timestamp')
+                prior_video = first_video if first_video is not None else prior
+                prior_audio = first_audio if first_audio is not None else prior
+                window_newer = all(old is None or 100 <= (current - old) & 0xffffffff < 0x80000000
+                                   for current, old in ((video[0], prior_video), (clocks[8][0], prior_audio)))
+                if not window_newer:
+                    return None
+                if 500 <= advance < 60000 and 500 <= audio_advance < 60000 and newer:
+                    # CDNs often burst several seconds of keyframe catch-up in
+                    # under half a second. Do not burn the byte budget merely
+                    # waiting for wall time: pace once, then require a later
+                    # packet from *both* tracks before the final observation.
+                    elapsed = time.monotonic() - started
+                    if elapsed < .5:
+                        paced_sample = (video[-1], clocks[8][-1])
+                        time.sleep(min(.5 - elapsed, _remaining_probe_time()))
+                        continue
+                    if paced_sample and any((current - before) & 0xffffffff == 0
+                                            for current, before in zip((video[-1], clocks[8][-1]), paced_sample)):
+                        continue
+                    return dict(media_timestamp=video[-1], media_first_timestamp=video[0],
+                                media_first_audio_timestamp=clocks[8][0])
+        return None
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        return None
+    except (OSError, ValueError, TimeoutError, http.client.HTTPException):
+        return None
+    finally:
+        if media_timer is not None:
+            media_timer.cancel()
+        if response is not None:
+            response.close()
+        for timer in watchdogs:
+            timer.cancel()
+        _PROBE_CONTEXT.watchdogs = previous_watchdogs
+
+
+def check_bridge(room, settings):
+    """Official API takes precedence; fallback can only provide positive live."""
+    from .providers import _PROBE_CONTEXT, ProbeResult
+    cache = validate_media_cache(room, settings.get('_wechat_media_cache'))
+    previous = getattr(_PROBE_CONTEXT, 'deadline', None)
+    # Reserve most of the existing check budget for direct media when the page
+    # has disappeared. Without a captured source, retain the original API budget.
+    if cache:
+        now = time.monotonic()
+        remaining = (previous or now + 8) - now
+        official_budget = max(.1, min(3, remaining - .5 if settings.get('_wechat_recording_active') else remaining / 2))
+        _PROBE_CONTEXT.deadline = min(previous or now + 8, now + official_budget)
+    try:
+        result = _check_official(room, settings)
+    finally:
+        _PROBE_CONTEXT.deadline = previous
+    if (result.live is not None or not cache
+            or result.error_code in ('wechat_bridge_session_mismatch', 'wechat_bridge_invalid_config')):
+        return result
+    if settings.get('_wechat_recording_active'):
+        # The coordinator rechecks the owned recorder *after* this result,
+        # never trusts a media snapshot carried through a slow worker request.
+        return result
+    fallback_deadline = min(previous or time.monotonic() + 5, time.monotonic() + 5)
+    _PROBE_CONTEXT.deadline = fallback_deadline
+    try:
+        timestamps = _probe_media(cache)
+    finally:
+        _PROBE_CONTEXT.deadline = previous
+    if timestamps is not None:
+        return media_result(cache, timestamps=timestamps)
+    return ProbeResult(None, message='微信页面未连接，且本场媒体暂未确认继续传输；保留当前场次并自动重试。源失效时重新打开直播刷新。',
+                       error_code='wechat_media_unavailable', status_source='wechat.media')

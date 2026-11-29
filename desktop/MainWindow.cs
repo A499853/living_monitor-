@@ -53,8 +53,10 @@ internal sealed class MainWindow : Form
 		base.AutoScaleMode = AutoScaleMode.Dpi;
 		base.StartPosition = FormStartPosition.CenterScreen;
 		base.Size = new Size(1580, 960);
-		MinimumSize = new Size(1120, 680);
 		Rectangle workingArea = Screen.PrimaryScreen.WorkingArea;
+		// The web workspace reflows on small windows; do not force a width
+		// larger than a laptop's usable area after Windows display scaling.
+		MinimumSize = new Size(Math.Min(640, workingArea.Width), Math.Min(480, workingArea.Height));
 		if (base.Width > workingArea.Width || base.Height > workingArea.Height)
 		{
 			base.Size = new Size(Math.Min(base.Width, workingArea.Width), Math.Min(base.Height, workingArea.Height));

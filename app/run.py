@@ -9,10 +9,10 @@ import os
 from pathlib import Path
 import sys
 import threading
-import urllib.request
 import subprocess
 
 from livewatch import __version__
+from livewatch.network import direct_opener
 
 
 def notify_failure(message):
@@ -112,7 +112,7 @@ def main(argv=None):
                 if not 1 <= port <= 65535:
                     raise ValueError()
                 origin = f"http://127.0.0.1:{port}"
-                with urllib.request.urlopen(origin + "/api/health", timeout=2) as response:
+                with direct_opener().open(origin + "/api/health", timeout=2) as response:
                     if json.load(response).get("app") != "LiveWatch":
                         raise ValueError()
                 return 0

@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 import re
 from urllib.parse import parse_qs, urlsplit
 
@@ -330,7 +331,7 @@ class EngineBridgeChecks(unittest.TestCase):
 
 
 class BackendBridgeChecks(unittest.TestCase):
-    def test_capture_receives_only_identities_and_requires_explicit_add(self):
+    def test_capture_automatically_imports_only_identities_and_preserves_user_settings(self):
         bridge = Bridge()
         self.addCleanup(bridge.close)
         bridge.set_body({'code': 1})
@@ -343,6 +344,10 @@ class BackendBridgeChecks(unittest.TestCase):
                 self.assertEqual(backend.request('POST', '/api/wechat/capture/start', body,
                     {'X-LiveWatch-Token': 'wrong'})[0], 403)
                 state = backend.json('POST', '/api/wechat/capture/start', body)
+                deadline = time.monotonic() + 5
+                while state.get('busy') and time.monotonic() < deadline:
+                    time.sleep(.02)
+                    state = backend.json('GET', '/api/wechat/capture')
                 self.assertTrue(state['running'])
                 self.assertEqual(state['candidates'], [])
                 script = Path(state['script_path']).read_text('utf-8')
@@ -375,12 +380,15 @@ class BackendBridgeChecks(unittest.TestCase):
                 self.assertEqual(len(state['candidates']), 1)
                 self.assertNotIn('nonce_id', state['candidates'][0])
                 self.assertNotIn('object_id', state['candidates'][0])
-                self.assertEqual(backend.json('GET', '/api/state')['rooms'], [])
-                self.assertEqual(bridge.snapshot_calls(), [], 'capture must not count as a live probe')
+                snapshot = backend.json('GET', '/api/state')
+                self.assertEqual(len(snapshot['rooms']), 1, 'opening a broadcast must import without a second click')
+                self.assertEqual(snapshot['wechat_capture']['imported_count'], 1)
+                self.assertTrue(result['data']['imported'])
                 self.assertEqual(capture(payload)[1]['data']['id'], candidate_id)
                 added = backend.json('POST', '/api/wechat/capture/add', {'candidate_id': candidate_id})
                 rid = added['room']['id']
-                self.assertFalse(added['updated'])
+                self.assertTrue(added['updated'])
+                self.assertFalse(added['changed'])
                 deadline = time.monotonic() + 5
                 while not bridge.snapshot_calls() and time.monotonic() < deadline:
                     time.sleep(.05)
@@ -390,7 +398,7 @@ class BackendBridgeChecks(unittest.TestCase):
                 self.assertEqual(room['room_input'], 'wx:' + USERNAME)
                 self.assertNotEqual(room['room_status'], 'live')
                 self.assertFalse(any(item['kind'] == 'live_started' for item in snapshot['events']))
-                backend.json('PUT', '/api/rooms/' + rid, {'monitor_enabled': False})
+                backend.json('PUT', '/api/rooms/' + rid, {'monitor_enabled': False, 'record_enabled': True})
                 updated = backend.json('POST', '/api/wechat/capture/add', {'candidate_id': candidate_id})
                 self.assertTrue(updated['updated'])
                 self.assertEqual(updated['room']['id'], rid)
@@ -409,7 +417,15 @@ class BackendBridgeChecks(unittest.TestCase):
                     {'candidate_id': candidate_id})[0], 400, 'stale UI must not restore the older session')
                 current_binding = backend.json('GET', '/api/room-source/' + rid)['room']['transfer_options']['wechat_bridge']
                 self.assertEqual(current_binding['live_id'], '888')
+                room = backend.json('GET', '/api/room-source/' + rid)['room']
+                self.assertFalse(room['monitor_enabled'])
+                self.assertTrue(room['record_enabled'])
+                self.assertEqual(capture(payload)[0], 400, 'old page must not rebind the previous session')
                 stopped = backend.json('POST', '/api/wechat/capture/stop', {})
+                deadline = time.monotonic() + 5
+                while stopped.get('busy') and time.monotonic() < deadline:
+                    time.sleep(.02)
+                    stopped = backend.json('GET', '/api/wechat/capture')
                 self.assertFalse(stopped['running'])
                 self.assertEqual(stopped['candidates'], [])
                 self.assertEqual(backend.request('POST', '/api/wechat/capture/add',
@@ -461,6 +477,271 @@ class BackendBridgeChecks(unittest.TestCase):
 
 
 class CaptureLifecycleChecks(unittest.TestCase):
+    def test_certificate_removal_api_is_async_exclusive_and_retryable(self):
+        from livewatch.server import LocalServer
+        from livewatch.wechat_runtime import CertificateConfirmationPending
+        with tempfile.TemporaryDirectory(prefix='livewatch-wechat-remove-cert-') as directory:
+            store = Store(directory)
+            engine = Engine(store, providers=object())
+            server = LocalServer(Path(directory), store, engine)
+            capture = server.wechat_capture
+            thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .02}, daemon=True)
+            thread.start()
+            entered, proceed = threading.Event(), threading.Event()
+            metadata = {'remove_pending': False}
+            attempts = []
+            # A private metadata marker, never an installed certificate. Keep
+            # runtime.snapshot real so its flags reach both API serializers.
+            capture.runtime.certificate_path.parent.mkdir(parents=True, exist_ok=True)
+            capture.runtime.certificate_path.write_text('{}', encoding='utf-8')
+
+            def slow_remove():
+                with capture.runtime.lock:
+                    attempts.append('remove')
+                    metadata['remove_pending'] = True
+                    entered.set()
+                    self.assertTrue(proceed.wait(5), 'test must release certificate wait')
+                    if len(attempts) == 1:
+                        raise CertificateConfirmationPending('测试：证书移除待确认')
+                    metadata['remove_pending'] = False
+                    capture.runtime.certificate_path.unlink()
+
+            def api(method, path, value=None, token=None):
+                connection = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=.75)
+                try:
+                    headers = {'Content-Type': 'application/json', 'X-LiveWatch-Token': server.token if token is None else token}
+                    connection.request(method, path, json.dumps(value) if value is not None else None, headers)
+                    response = connection.getresponse()
+                    return response.status, json.loads(response.read())
+                finally:
+                    connection.close()
+            try:
+                with patch.object(capture.runtime, '_load_certificate', side_effect=lambda: dict(metadata)), \
+                        patch.object(capture.runtime, 'remove_certificate', side_effect=slow_remove) as removed:
+                    capture.start('http://127.0.0.1:2022')
+                    self.assertTrue(capture.summary()['certificate_retained'])
+                    self.assertFalse(capture.summary()['certificate_cleanup_pending'])
+                    self.assertEqual(api('POST', '/api/wechat/capture/remove-certificate', {}, token='wrong')[0], 403)
+                    removed.assert_not_called()
+                    before = time.monotonic()
+                    status, state = api('POST', '/api/wechat/capture/remove-certificate', {})
+                    self.assertEqual(status, 200)
+                    self.assertLess(time.monotonic() - before, .75)
+                    self.assertTrue(state['busy'])
+                    self.assertTrue(entered.wait(1))
+                    self.assertEqual(api('GET', '/api/health')[0], 200)
+                    for path in ('/api/state', '/api/wechat/capture'):
+                        status, state = api('GET', path)
+                        self.assertEqual(status, 200)
+                        summary = state['wechat_capture'] if path == '/api/state' else state
+                        self.assertTrue(summary['busy'])
+                        self.assertEqual(summary['phase'], 'stopping')
+                        self.assertFalse(summary['running'], 'stop receiving before waiting for Windows')
+                        self.assertTrue(summary['certificate_retained'])
+                        self.assertTrue(summary['certificate_cleanup_pending'])
+                        if 'runtime' in summary:
+                            self.assertTrue(summary['runtime']['certificate_cleanup_pending'])
+                    for action in ('remove-certificate', 'stop', 'stop-bridge', 'start'):
+                        self.assertEqual(api('POST', '/api/wechat/capture/' + action, {})[0], 400)
+                    self.assertEqual(removed.call_count, 1)
+                    proceed.set()
+                    capture.task.join(2)
+                    self.assertFalse(capture.task.is_alive())
+                    status, state = api('GET', '/api/wechat/capture')
+                    self.assertEqual(status, 200)
+                    self.assertFalse(state['busy'])
+                    self.assertEqual(state['phase'], 'error')
+                    self.assertIn('证书移除待确认', state['error'])
+                    self.assertTrue(state['certificate_retained'])
+                    self.assertTrue(state['certificate_cleanup_pending'])
+                    self.assertEqual(api('POST', '/api/wechat/capture/remove-certificate', {})[0], 200)
+                    capture.task.join(2)
+                    self.assertFalse(capture.task.is_alive())
+                    self.assertEqual(removed.call_count, 2)
+                    for path in ('/api/state', '/api/wechat/capture'):
+                        status, state = api('GET', path)
+                        self.assertEqual(status, 200)
+                        summary = state['wechat_capture'] if path == '/api/state' else state
+                        self.assertFalse(summary['busy'])
+                        self.assertFalse(summary['certificate_retained'])
+                        self.assertFalse(summary['certificate_cleanup_pending'])
+                        self.assertEqual(summary['error'], '')
+                        self.assertEqual(summary['phase'], 'idle')
+            finally:
+                proceed.set()
+                if capture.task: capture.task.join(3)
+                capture.runtime.certificate_path.unlink(missing_ok=True)
+                server.shutdown()
+                server.server_close()
+                thread.join(2)
+                engine.close()
+                store.close()
+
+    def test_duplicate_capture_does_not_reset_or_refresh_monitoring(self):
+        with tempfile.TemporaryDirectory(prefix='livewatch-wechat-idempotence-') as directory:
+            store = Store(directory)
+            engine = Engine(store, providers=object())
+            capture = WechatCapture(directory, store, engine)
+            try:
+                capture.start('http://127.0.0.1:2022')
+                payload = {'object_id': OBJECT, 'nonce_id': 'nonce', 'live_id': SESSION,
+                           'username': USERNAME, 'nickname': '自动导入测试'}
+                with patch.object(engine, 'room_changed', wraps=engine.room_changed) as changed, \
+                        patch.object(engine, 'refresh', wraps=engine.refresh) as refresh:
+                    first = capture.receive(payload, capture.server.capture_token)
+                    stamp = capture.summary()['last_imported']['at']
+                    for _ in range(8):
+                        capture.receive(payload, capture.server.capture_token)
+                    capture.receive(payload | {'nonce_id': 'incidental-change', 'nickname': '页面昵称变化'},
+                                    capture.server.capture_token)
+                    self.assertEqual(changed.call_count, 1)
+                    self.assertEqual(refresh.call_count, 1)
+                    self.assertEqual(capture.summary()['last_imported']['at'], stamp)
+                    self.assertEqual(capture.summary()['imported_count'], 1)
+                    rid = first['room_id']
+                    store.update_room(rid, {'monitor_enabled': False, 'record_enabled': True})
+                    capture.receive(payload | {'object_id': '777', 'nonce_id': 'next', 'live_id': '888'},
+                                    capture.server.capture_token)
+                    self.assertEqual(changed.call_count, 2)
+                    self.assertEqual(refresh.call_count, 2)
+                    self.assertEqual(len(store.list_rooms()), 1)
+                    self.assertFalse(store.get_room(rid)['monitor_enabled'])
+                    self.assertTrue(store.get_room(rid)['record_enabled'])
+            finally:
+                capture.close()
+                engine.close()
+                store.close()
+
+    def test_async_start_requires_consent_and_polling_remains_responsive(self):
+        from livewatch.server import LocalServer
+        with tempfile.TemporaryDirectory(prefix='livewatch-wechat-async-') as directory:
+            store = Store(directory)
+            engine = Engine(store, providers=object())
+            server = LocalServer(Path(directory), store, engine)
+            capture = server.wechat_capture
+            thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .02}, daemon=True)
+            thread.start()
+            entered, proceed = threading.Event(), threading.Event()
+
+            def slow_start(_script):
+                with capture.runtime.lock:
+                    entered.set()
+                    self.assertTrue(proceed.wait(3))
+
+            def api(method, path, value=None):
+                connection = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=.75)
+                try:
+                    headers = {'Content-Type': 'application/json', 'X-LiveWatch-Token': server.token}
+                    connection.request(method, path, json.dumps(value) if value is not None else None, headers)
+                    response = connection.getresponse()
+                    return response.status, json.loads(response.read())
+                finally:
+                    connection.close()
+            try:
+                with patch.object(capture.runtime, 'start', side_effect=slow_start) as started:
+                    self.assertEqual(api('POST', '/api/wechat/capture/start', {'managed': True})[0], 400)
+                    started.assert_not_called()
+                    before = time.monotonic()
+                    status, state = api('POST', '/api/wechat/capture/start', {'managed': True, 'consent': True})
+                    self.assertEqual(status, 200)
+                    self.assertLess(time.monotonic() - before, .75)
+                    self.assertTrue(entered.wait(1))
+                    self.assertTrue(state['busy'])
+                    self.assertEqual(api('GET', '/api/health')[0], 200)
+                    status, state = api('GET', '/api/state')
+                    self.assertEqual(status, 200)
+                    self.assertTrue(state['wechat_capture']['busy'])
+                    self.assertEqual(state['wechat_capture']['phase'], 'starting')
+                    self.assertEqual(api('GET', '/api/wechat/capture')[0], 200)
+                    self.assertEqual(api('POST', '/api/wechat/capture/start', {'managed': True, 'consent': True})[0], 400)
+                    proceed.set()
+                    capture.task.join(2)
+                    self.assertFalse(capture.summary()['busy'])
+                    self.assertEqual(capture.summary()['phase'], 'running')
+            finally:
+                proceed.set()
+                if capture.task: capture.task.join(3)
+                server.shutdown()
+                server.server_close()
+                thread.join(2)
+                engine.close()
+                store.close()
+
+    def test_late_account_metadata_keeps_recording_identity_and_session(self):
+        with tempfile.TemporaryDirectory(prefix='livewatch-wechat-contact-') as directory:
+            store = Store(directory)
+            store.update_settings({'sound_enabled': False, 'min_free_disk_gib': 0})
+            recorder = FakeRecorder()
+            engine = Engine(store, providers=object(), recorder=recorder)
+            capture = WechatCapture(directory, store, engine)
+            try:
+                capture.start('http://127.0.0.1:2022')
+                payload = {'object_id': OBJECT, 'nonce_id': 'nonce', 'live_id': SESSION,
+                           'username': '', 'nickname': ''}
+                rid = capture.receive(payload, capture.server.capture_token)['room_id']
+                room = store.update_room(rid, {'record_enabled': True})
+                original_identity = engine._identity(room)
+                from livewatch.providers import ProbeResult
+                future = concurrent.futures.Future()
+                future.set_result(ProbeResult(True, stream_url='http://127.0.0.1/live.flv',
+                    live_session_id=SESSION, live_started_at='2023-11-14T22:13:20+00:00',
+                    started_at_source='wechat.joinLive.startTime', status_source='wechat.joinLive'))
+                engine._accept_finished(rid, future, (future, original_identity, engine.auth_generation))
+                self.assertEqual(len(recorder.starts), 1)
+                session_id = store.get_open_session(rid)['id']
+                item = capture.receive(payload | {'username': USERNAME, 'nickname': '完整昵称'},
+                                       capture.server.capture_token)
+                self.assertEqual(item['room_id'], rid)
+                self.assertEqual(len(store.list_rooms()), 1)
+                room = store.get_room(rid)
+                self.assertEqual(room['room_input'], 'wx:session:' + SESSION)
+                self.assertEqual(room['transfer_options']['wechat_account_alias'], USERNAME)
+                self.assertEqual(engine._identity(room), original_identity)
+                self.assertEqual(store.get_open_session(rid)['id'], session_id)
+                self.assertEqual(recorder.stops, 0)
+                self.assertEqual(len(recorder.starts), 1)
+                self.assertTrue(recorder.status(rid)['running'])
+                self.assertTrue(room['monitor_enabled'])
+                self.assertTrue(room['record_enabled'])
+                rebound = capture.receive(payload | {'username': USERNAME, 'object_id': '777', 'live_id': '888'},
+                                          capture.server.capture_token)
+                self.assertEqual(rebound['room_id'], rid)
+                self.assertEqual(len(store.list_rooms()), 1)
+                self.assertEqual(store.get_room(rid)['room_input'], 'wx:' + USERNAME)
+                self.assertEqual(store.get_room(rid)['transfer_options']['wechat_bridge']['live_id'], '888')
+            finally:
+                capture.close()
+                engine.close()
+                store.close()
+
+    def test_async_failure_is_visible_and_manual_mode_does_not_start_runtime(self):
+        from livewatch.wechat_runtime import RuntimeErrorSafe
+        with tempfile.TemporaryDirectory(prefix='livewatch-wechat-error-') as directory:
+            store = Store(directory)
+            engine = Engine(store, providers=object())
+            capture = WechatCapture(directory, store, engine)
+            try:
+                with patch.object(capture.runtime, 'start', side_effect=RuntimeErrorSafe('测试桥接失败')) as started:
+                    capture.request('start', managed=True, consent=True)
+                    capture.task.join(2)
+                    self.assertFalse(capture.summary()['busy'])
+                    self.assertEqual(capture.summary()['phase'], 'error')
+                    self.assertIn('测试桥接失败', capture.summary()['error'])
+                    self.assertFalse(capture.summary()['running'])
+                    self.assertEqual(started.call_count, 1)
+                    capture.runtime_error = ''
+                    capture.request('start', auto_import=False)
+                    capture.task.join(2)
+                    self.assertEqual(started.call_count, 1)
+                    capture.receive({'object_id': OBJECT, 'nonce_id': 'nonce', 'live_id': SESSION,
+                                     'username': USERNAME, 'nickname': '手动模式'}, capture.server.capture_token)
+                    self.assertEqual(store.list_rooms(), [])
+            finally:
+                if capture.task: capture.task.join(3)
+                capture.close()
+                engine.close()
+                store.close()
+
     def test_stop_serializes_with_start_and_close_prevents_restart(self):
         with tempfile.TemporaryDirectory(prefix='livewatch-wechat-lifecycle-') as directory:
             store = Store(directory)

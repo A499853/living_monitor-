@@ -24,6 +24,7 @@ import time
 import urllib.request
 
 from .wechat import _NoRedirect
+from .wechat_proxy import WechatProxyPAC, ProxyConfigurationError, build_pac
 
 PROXY_KEYS = ('ProxyEnable', 'ProxyServer', 'ProxyOverride', 'AutoConfigURL', 'AutoDetect')
 PROXY_VALUES = {'ProxyServer': ['127.0.0.1:2023', 1], 'ProxyOverride': ['<local>', 1],
@@ -46,6 +47,94 @@ class _WindowsJob:
         if self.handle:
             self.kernel.CloseHandle(self.handle)
             self.handle = None
+
+
+class _ProxyFileTime(ctypes.Structure):
+    _fields_ = [('low', ctypes.c_uint32), ('high', ctypes.c_uint32)]
+
+
+class _ProxyOptionValue(ctypes.Union):
+    _fields_ = [('number', ctypes.c_uint32), ('string', ctypes.c_void_p), ('time', _ProxyFileTime)]
+
+
+class _ProxyOption(ctypes.Structure):
+    _fields_ = [('option', ctypes.c_uint32), ('value', _ProxyOptionValue)]
+
+
+class _ProxyOptionList(ctypes.Structure):
+    _fields_ = [('size', ctypes.c_uint32), ('connection', ctypes.c_void_p),
+               ('count', ctypes.c_uint32), ('error', ctypes.c_uint32),
+               ('options', ctypes.POINTER(_ProxyOption))]
+
+
+class _WinInetProxy:
+    """The default LAN connection's supported WinINet proxy settings API.
+
+    Auto-detect lives in per-connection flags, not a root AutoDetect registry
+    value. Root values alone can leave PAC disabled or miss active WPAD.
+    """
+    def __init__(self):
+        self.api = ctypes.WinDLL('wininet', use_last_error=True)
+        self.api.InternetQueryOptionW.argtypes = [ctypes.c_void_p, ctypes.c_uint32,
+                                                ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        self.api.InternetQueryOptionW.restype = ctypes.c_int
+        self.api.InternetSetOptionW.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32]
+        self.api.InternetSetOptionW.restype = ctypes.c_int
+
+    def read(self):
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.GlobalFree.argtypes = [ctypes.c_void_p]
+        kernel.GlobalFree.restype = ctypes.c_void_p
+        # FLAGS_UI reports the actual user selection even when automatic
+        # detection has temporarily failed. Older WinINet may only expose FLAGS.
+        for flag_option in (10, 1):
+            options = (_ProxyOption * 4)()
+            for option, kind in zip(options, (flag_option, 2, 3, 4)):
+                option.option = kind
+            listing = _ProxyOptionList(ctypes.sizeof(_ProxyOptionList), None, 4, 0, options)
+            size = ctypes.c_uint32(ctypes.sizeof(listing))
+            try:
+                if self.api.InternetQueryOptionW(None, 75, ctypes.byref(listing), ctypes.byref(size)):
+                    return {'flags': options[0].value.number,
+                            'ProxyServer': ctypes.wstring_at(options[1].value.string) if options[1].value.string else '',
+                            'ProxyOverride': ctypes.wstring_at(options[2].value.string) if options[2].value.string else '',
+                            'AutoConfigURL': ctypes.wstring_at(options[3].value.string) if options[3].value.string else ''}
+                if flag_option != 10 or ctypes.get_last_error() != 87:
+                    break
+            finally:
+                for option in options[1:]:
+                    if option.value.string:
+                        kernel.GlobalFree(option.value.string)
+        raise RuntimeErrorSafe('无法读取 Windows 的实际代理配置，未更改网络设置。')
+
+    def write(self, name, entry):
+        current = self.read()
+        flags = current['flags']
+        value = entry[0] if entry else None
+        changes = []
+        if name in ('ProxyEnable', 'AutoDetect'):
+            bit = 2 if name == 'ProxyEnable' else 8
+            flags = (flags | bit) if value else (flags & ~bit)
+        elif name == 'AutoConfigURL':
+            flags = (flags | 4) if value else (flags & ~4)
+            changes.append((4, value or ''))
+        else:
+            changes.append((2 if name == 'ProxyServer' else 3, value or ''))
+        # Keep every unrelated flag; when the last routing method is removed,
+        # DIRECT is the valid equivalent of "no proxy" in Windows settings.
+        if not flags & 15:
+            flags |= 1
+        options = (_ProxyOption * (len(changes) + 1))()
+        options[0].option, options[0].value.number = 1, flags
+        strings = []
+        for option, (kind, text) in zip(options[1:], changes):
+            buffer = ctypes.create_unicode_buffer(text)
+            strings.append(buffer)  # Keep string storage alive through the call.
+            option.option = kind
+            option.value.string = ctypes.cast(buffer, ctypes.c_void_p).value
+        listing = _ProxyOptionList(ctypes.sizeof(_ProxyOptionList), None, len(options), 0, options)
+        if not self.api.InternetSetOptionW(None, 75, ctypes.byref(listing), ctypes.sizeof(listing)):
+            raise RuntimeErrorSafe('Windows 未能更新代理配置，已保留恢复记录。')
 
 
 class WindowsIntegration:
@@ -125,13 +214,38 @@ class WindowsIntegration:
                     result[name] = [value, kind]
                 except FileNotFoundError:
                     result[name] = None
+        actual = _WinInetProxy().read()
+        for name in ('ProxyServer', 'ProxyOverride', 'AutoConfigURL'):
+            entry = result[name]
+            if actual[name] != (entry[0] if entry else ''):
+                result[name] = [actual[name], 1] if actual[name] else None
+        enabled = int(bool(actual['flags'] & 2))
+        if enabled != (result['ProxyEnable'][0] if result['ProxyEnable'] else 0):
+            result['ProxyEnable'] = [enabled, 4]
+        # There is no meaningful root-key absence to preserve for WPAD: backup
+        # the actual connection state so recovery restores what Windows used.
+        result['AutoDetect'] = [int(bool(actual['flags'] & 8)), 4]
         return result
+
+    @staticmethod
+    def automatic_proxy_enabled():
+        # Windows can retain a PAC URL after its checkbox has been switched off.
+        # URL equality alone therefore does not prove we still own the route.
+        return bool(_WinInetProxy().read()['flags'] & 4)
 
     @staticmethod
     def registry_write(name, entry):
         import winreg
         if name not in PROXY_KEYS:
             raise RuntimeErrorSafe('代理恢复字段无效。')
+        if entry is not None and (not isinstance(entry, list) or len(entry) != 2
+                or (name in ('ProxyEnable', 'AutoDetect') and (entry[1] != 4 or entry[0] not in (0, 1)))
+                or (name not in ('ProxyEnable', 'AutoDetect') and
+                    (entry[1] not in (1, 2) or not isinstance(entry[0], str)))):
+            raise RuntimeErrorSafe('代理恢复值无效。')
+        _WinInetProxy().write(name, entry)
+        # Keep root-key absence/type for legacy readers and old journals. The
+        # supported API above is what activates the effective connection flags.
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
                 r'Software\Microsoft\Windows\CurrentVersion\Internet Settings', 0, winreg.KEY_SET_VALUE) as key:
             if entry is None:
@@ -315,8 +429,30 @@ class WindowsIntegration:
     def certificate_present(fingerprint):
         return WindowsIntegration._certificate_action(fingerprint)
 
+    @staticmethod
+    def certificate_info(cert, key):
+        """Validate the saved PEM/key pair without changing a certificate store."""
+        try:
+            # CPython's bundled OpenSSL decoder reads X.509 validity and subject;
+            # loading the chain also verifies that its private key matches.
+            info = ssl._ssl._test_decode_cert(str(cert))
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.load_cert_chain(str(cert), str(key), password=lambda: '')
+            names = [value for row in info['subject'] for field, value in row if field == 'commonName']
+            if len(names) != 1 or not re.fullmatch(r'LiveWatch-[0-9a-f]{32}', names[0]):
+                raise ValueError
+            return {'name': names[0], 'not_before': ssl.cert_time_to_seconds(info['notBefore']),
+                    'expires': ssl.cert_time_to_seconds(info['notAfter'])}
+        except (OSError, ValueError, KeyError, TypeError, ssl.SSLError):
+            raise RuntimeErrorSafe('视频号证书或私钥无效，请移除捕获证书后重新启动捕获。') from None
+
     def certificate_add(self, path):
-        self._run('certutil.exe', ['-user', '-addstore', 'Root', str(path)])
+        # This waits for a human security confirmation in a background task.
+        # The ordinary command timeout is too short to read the Windows dialog.
+        try:
+            self._run('certutil.exe', ['-user', '-addstore', 'Root', str(path)], timeout=120)
+        except RuntimeErrorSafe:
+            raise RuntimeErrorSafe('证书安装未完成或等待超过 2 分钟；请重试后台捕获并在 Windows 提示中确认。') from None
 
     def certificate_remove(self, fingerprint):
         if not isinstance(fingerprint, str) or not re.fullmatch(r'[A-Fa-f0-9]{40}', fingerprint):
@@ -334,12 +470,12 @@ class WindowsIntegration:
                 timeout=30, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         except subprocess.TimeoutExpired:
             raise CertificateConfirmationPending(
-                'Windows 证书移除确认已超时。请重试“关闭桥接并恢复网络”，并在 Windows 确认窗口点击“是”。') from None
+                'Windows 证书移除确认已超时。请重试“移除捕获证书”，并在 Windows 确认窗口点击“是”。') from None
         except OSError:
-            raise RuntimeErrorSafe('无法启动视频号证书移除，请重试关闭桥接。') from None
+            raise RuntimeErrorSafe('无法启动视频号证书移除，请重试“移除捕获证书”。') from None
         if result.returncode:
             raise CertificateConfirmationPending(
-                'Windows 尚未确认移除本次视频号证书。请重试“关闭桥接并恢复网络”，并在 Windows 确认窗口点击“是”。')
+                'Windows 尚未确认移除本次视频号证书。请重试“移除捕获证书”，并在 Windows 确认窗口点击“是”。')
 
 
 class WechatRuntime:
@@ -356,6 +492,7 @@ class WechatRuntime:
         self.executable = self.bundle_root / 'tools' / 'wechat-bridge' / 'wx_video_download.exe'
         self.workdir = self.root / 'data' / 'wechat-bridge'
         self.journal_path = self.workdir / 'recovery.json'
+        self.certificate_path = self.workdir / 'certificate.json'
         self.config_path = self.workdir / 'config.yaml'
         self.system = system or WindowsIntegration()
         self.lock = threading.RLock()
@@ -365,14 +502,22 @@ class WechatRuntime:
         self.guard = None
         self.state = None
         self.running = False
+        self.pac_server = None
         self.last_error = ''
         self._watchdog_stop = threading.Event()
 
     def snapshot(self):
         alive = self.running and self.process is not None and self.process.poll() is None
+        try:
+            certificate = self._load_certificate() or {}
+            certificate_cleanup_pending = bool(certificate.get('remove_pending'))
+        except RuntimeErrorSafe:
+            certificate_cleanup_pending = True
         return {'running': alive,
                 'api_base': self.api_base, 'proxy_address': '127.0.0.1:2023',
                 'recovery_pending': self.journal_path.exists() and not alive,
+                'certificate_retained': self.certificate_path.exists(),
+                'certificate_cleanup_pending': certificate_cleanup_pending,
                 'last_error': self.last_error}
 
     def _watch_process(self, process, stopped):
@@ -486,6 +631,16 @@ class WechatRuntime:
                         raise ValueError
             if not isinstance(state.get('proxy_keys', []), list) or any(key not in PROXY_KEYS for key in state.get('proxy_keys', [])):
                 raise ValueError
+            applied = state.get('proxy_applied')
+            if applied is not None:
+                if (not isinstance(applied, dict) or set(applied) != {'AutoConfigURL', 'AutoDetect', 'ProxyEnable'}
+                        or applied['AutoDetect'] != [0, 4] or applied['ProxyEnable'] != [0, 4]
+                        or not isinstance(applied['AutoConfigURL'], list) or len(applied['AutoConfigURL']) != 2
+                        or applied['AutoConfigURL'][1] != 1
+                        or not re.fullmatch(r'http://127\.0\.0\.1:[0-9]{1,5}/wechat-[0-9a-f]{32}\.pac', applied['AutoConfigURL'][0])):
+                    raise ValueError
+                if any(key not in applied for key in state.get('proxy_keys', [])):
+                    raise ValueError
             fingerprint = state.get('certificate', '')
             if fingerprint and not re.fullmatch(r'[A-F0-9]{40}', fingerprint):
                 raise ValueError
@@ -575,38 +730,109 @@ class WechatRuntime:
             time.sleep(.1)
         raise RuntimeErrorSafe('视频号本机代理启动超时。')
 
-    def _certificate(self):
-        name = 'LiveWatch-' + secrets.token_hex(16)
-        result = self._api('/api/proxy/certificate/generate',
-            {'name': name, 'install': False, 'restart': False, 'valid_years': 2}, timeout=15)
-        paths = result.get('config', {}).get('cert', {})
-        cert = Path(paths.get('file', '')).resolve()
-        key = Path(paths.get('key', '')).resolve()
+    def _save_certificate(self, identity):
+        temporary = self.certificate_path.with_suffix('.tmp')
+        for path in (self.certificate_path, temporary):
+            if path.is_symlink() or (hasattr(path, 'is_junction') and path.is_junction()):
+                raise RuntimeErrorSafe('视频号证书记录不能是链接。')
+        with temporary.open('w', encoding='utf-8') as handle:
+            json.dump(identity, handle, ensure_ascii=False)
+            handle.flush(); os.fsync(handle.fileno())
+        self.system.secure_directory(temporary)
+        os.replace(temporary, self.certificate_path)
+
+    def _load_certificate(self):
+        """Read ownership independently of the per-activation recovery journal."""
+        path = self.certificate_path
+        if not path.exists() and not path.is_symlink():
+            return None
+        try:
+            if (path.is_symlink() or (hasattr(path, 'is_junction') and path.is_junction())
+                    or path.stat().st_size > 8192):
+                raise ValueError
+            identity = json.loads(path.read_text(encoding='utf-8'))
+            if (not isinstance(identity, dict) or identity.get('version') != 1
+                    or not re.fullmatch(r'[A-F0-9]{40}', identity.get('fingerprint', ''))
+                    or not re.fullmatch(r'LiveWatch-[0-9a-f]{32}', identity.get('name', ''))
+                    or not re.fullmatch(r'[a-f0-9]{64}', identity.get('key_sha256', ''))):
+                raise ValueError
+            for field in ('cert', 'key'):
+                name = identity.get(field)
+                if not isinstance(name, str) or not name or Path(name).name != name or name in ('.', '..'):
+                    raise ValueError
+            if identity['cert'] == identity['key']:
+                raise ValueError
+            return identity
+        except (ValueError, TypeError, OSError):
+            raise RuntimeErrorSafe('视频号证书记录无效，已保留记录，未修改 Windows 证书。') from None
+
+    def _certificate_files(self, cert, key):
         parent = self._safe_certs_directory().resolve()
-        if cert.parent != parent or key.parent != parent or not cert.is_file() or not key.is_file():
-            raise RuntimeErrorSafe('视频号服务未生成有效的本机证书。')
-        # The parent ACL is restricted before generation, so newly written keys
-        # are never briefly readable through a broadly inherited user ACL.
+        for path in (cert, key):
+            if (path.is_symlink() or (hasattr(path, 'is_junction') and path.is_junction())
+                    or path.resolve().parent != parent or not path.is_file()
+                    or not 0 < path.stat().st_size <= 65536):
+                raise RuntimeErrorSafe('视频号证书文件无效，请移除捕获证书后重新启动捕获。')
         self.system.secure_directory(parent)
         self.system.secure_directory(key)
         try:
-            der = ssl.PEM_cert_to_DER_cert(cert.read_text(encoding='ascii'))
-            fingerprint = hashlib.sha1(der).hexdigest().upper()
+            fingerprint = hashlib.sha1(ssl.PEM_cert_to_DER_cert(cert.read_text(encoding='ascii'))).hexdigest().upper()
+            key_hash = hashlib.sha256(key.read_bytes()).hexdigest()
         except (ValueError, OSError, UnicodeError):
             raise RuntimeErrorSafe('视频号本机证书格式无效。') from None
-        if self.system.certificate_present(fingerprint):
-            raise RuntimeErrorSafe('视频号证书已存在，未接管已有证书。')
-        self.state.update(certificate=fingerprint, certificate_owned=True)
-        self._save()  # Intent first: a crash after certutil can still be undone.
-        self.system.certificate_add(cert)
+        info = self.system.certificate_info(cert, key)
+        if not info['not_before'] <= time.time() < info['expires'] - 300:
+            raise RuntimeErrorSafe('视频号捕获证书已过期或尚未生效，请移除捕获证书后重新启动捕获。')
+        return fingerprint, key_hash, info
+
+    def _certificate(self):
+        identity = self._load_certificate()
+        if identity:
+            if identity.get('remove_pending'):
+                raise RuntimeErrorSafe('视频号捕获证书正在等待移除，请先完成“移除捕获证书”。')
+            parent = self._safe_certs_directory()
+            cert, key = parent / identity['cert'], parent / identity['key']
+            fingerprint, key_hash, info = self._certificate_files(cert, key)
+            if (fingerprint != identity['fingerprint'] or key_hash != identity['key_sha256']
+                    or info['name'] != identity['name']):
+                raise RuntimeErrorSafe('视频号证书与所属记录不一致，请移除捕获证书后重新启动捕获。')
+        else:
+            name = 'LiveWatch-' + secrets.token_hex(16)
+            result = self._api('/api/proxy/certificate/generate',
+                {'name': name, 'install': False, 'restart': False, 'valid_years': 2}, timeout=15)
+            paths = result.get('config', {}).get('cert', {})
+            cert, key = Path(paths.get('file', '')), Path(paths.get('key', ''))
+            fingerprint, key_hash, info = self._certificate_files(cert, key)
+            if info['name'] != name or self.system.certificate_present(fingerprint):
+                raise RuntimeErrorSafe('视频号证书已存在或身份不符，未接管已有证书。')
+            identity = {'version': 1, 'name': name, 'fingerprint': fingerprint,
+                        'key_sha256': key_hash, 'cert': cert.name, 'key': key.name,
+                        'expires': info['expires']}
+            # Record exact ownership before installation. If the add call times
+            # out after writing, recovery retains this known certificate and a
+            # retry checks its presence instead of prompting to reinstall it.
+            self._save_certificate(identity)
+        self.state.update(certificate=fingerprint, certificate_owned=True, certificate_persistent=True)
+        self._save()
+        if not self.system.certificate_present(fingerprint):
+            self.system.certificate_add(cert)
         if not self.system.certificate_present(fingerprint):
             raise RuntimeErrorSafe('当前用户的证书安装未生效。')
-        return {'cert.file': str(cert), 'cert.key': str(key), 'cert.name': name}
+        return {'cert.file': str(cert.resolve()), 'cert.key': str(key.resolve()), 'cert.name': identity['name']}
 
     def _apply_proxy(self):
-        self.state['proxy_backup'] = self.system.registry_read()
+        backup = self.system.registry_read()
+        try:
+            self.pac_server = WechatProxyPAC(backup)
+        except ProxyConfigurationError as exc:
+            raise RuntimeErrorSafe(str(exc)) from None
+        self.state['proxy_backup'] = backup
+        # Journal the exact random PAC URL, so recovery never clears a user's
+        # later auto-configuration. Keep the original manual values untouched.
+        applied = {'AutoConfigURL': [self.pac_server.url, 1], 'AutoDetect': [0, 4], 'ProxyEnable': [0, 4]}
+        self.state['proxy_applied'] = applied
         self._save()
-        for name, entry in PROXY_VALUES.items():
+        for name, entry in applied.items():
             self.state['proxy_keys'].append(name)
             self._save()  # Journal intent before each possibly partial write.
             self.system.registry_write(name, entry)
@@ -618,7 +844,21 @@ class WechatRuntime:
         if backup is None or not names:
             return
         current = self.system.registry_read()
-        if current.get('ProxyServer') == PROXY_VALUES['ProxyServer']:
+        applied = self.state.get('proxy_applied', PROXY_VALUES)
+        if 'proxy_applied' in self.state:
+            owns_auto_route = (current.get('AutoConfigURL') == applied['AutoConfigURL']
+                               and self.system.automatic_proxy_enabled())
+            # A changed routing owner (PAC or manual proxy) belongs to the user.
+            # Restore only our remaining fields, never replace their new route.
+            for name in reversed(names):
+                if current.get(name) == applied[name]:
+                    if name == 'ProxyEnable' and (current.get('ProxyServer') != backup.get('ProxyServer')
+                            or not owns_auto_route):
+                        continue
+                    if name == 'AutoDetect' and not owns_auto_route:
+                        continue
+                    self.system.registry_write(name, backup[name])
+        elif current.get('ProxyServer') == PROXY_VALUES['ProxyServer']:
             # A user can change another field while our proxy is active. Restore
             # only entries still carrying exactly the value we set.
             for name in reversed(names):
@@ -641,6 +881,9 @@ class WechatRuntime:
             self._restore_proxy()
         except Exception:
             errors.append('Windows 代理尚未恢复')
+        if self.pac_server is not None:
+            self.pac_server.close()
+            self.pac_server = None
         # Even if registry writes fail, close our listener instead of letting a
         # half-configured service keep intercepting. The journal remains retryable.
         try:
@@ -674,7 +917,10 @@ class WechatRuntime:
         except Exception:
             errors.append('视频号服务尚未退出')
         fingerprint = self.state.get('certificate')
-        if fingerprint and self.state.get('certificate_owned'):
+        # Persistent certificates belong to the installation, not this activation.
+        # Retain them on stop, startup failure and crash recovery. Legacy journals
+        # without this marker still remove their temporary certificate exactly.
+        if fingerprint and self.state.get('certificate_owned') and not self.state.get('certificate_persistent'):
             try:
                 self.state['certificate_confirmation_pending'] = False
                 self._save()
@@ -738,6 +984,12 @@ class WechatRuntime:
                     raise RuntimeErrorSafe('视频号捕获脚本尚未准备好。')
                 if self.system.listener_pid(2022) or self.system.listener_pid(2023):
                     raise RuntimeErrorSafe('视频号使用的 2022 或 2023 端口已被占用，请先关闭占用程序。')
+                try:
+                    # Reject incompatible automatic routing before asking
+                    # Windows to install a certificate or starting the bridge.
+                    build_pac(self.system.registry_read())
+                except ProxyConfigurationError as exc:
+                    raise RuntimeErrorSafe(str(exc)) from None
                 self._clear_stale_pid_file()
                 certs = self._safe_certs_directory()
                 self.system.secure_directory(self.workdir)
@@ -800,6 +1052,48 @@ class WechatRuntime:
                 if self.state:
                     self._cleanup()
                 return self.snapshot()
+            finally:
+                self._release()
+
+    def remove_certificate(self):
+        """Explicit opt-out: stop interception, then remove only our saved root."""
+        with self.lock:
+            self.stop()
+            self._acquire()
+            try:
+                identity = self._load_certificate()
+                if identity is None:
+                    return self.snapshot()
+                identity['remove_pending'] = True
+                self._save_certificate(identity)
+                fingerprint = identity['fingerprint']
+                if self.system.certificate_present(fingerprint):
+                    self.system.certificate_remove(fingerprint)
+                if self.system.certificate_present(fingerprint):
+                    raise RuntimeErrorSafe('视频号捕获证书尚未移除，请重试“移除捕获证书”。')
+                # Delete only unchanged owned files. A replaced file or link is
+                # deliberately preserved; it must never redirect deletion.
+                parent = self._safe_certs_directory()
+                for field in ('cert', 'key'):
+                    path = parent / identity[field]
+                    if (path.is_symlink() or (hasattr(path, 'is_junction') and path.is_junction())
+                            or not path.is_file() or path.resolve().parent != parent.resolve()):
+                        continue
+                    try:
+                        if field == 'cert':
+                            matches = hashlib.sha1(ssl.PEM_cert_to_DER_cert(path.read_text('ascii'))).hexdigest().upper() == fingerprint
+                        else:
+                            matches = hashlib.sha256(path.read_bytes()).hexdigest() == identity['key_sha256']
+                        if matches:
+                            path.unlink()
+                    except (ValueError, UnicodeError):
+                        pass
+                self.certificate_path.unlink()
+                self.last_error = ''
+                return self.snapshot()
+            except RuntimeErrorSafe as exc:
+                self.last_error = str(exc)
+                raise
             finally:
                 self._release()
 

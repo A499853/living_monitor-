@@ -147,6 +147,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._reply(200, avatar[0], avatar[1])
             if path == "/api/state":
                 state = self.server.engine.snapshot()
+                state['wechat_capture'] = self.server.wechat_capture.summary()
                 state["auth"]=authorization_status(self.server.store.get_settings().get("douyin_cookie",""))
                 settings = state.get("settings", {})
                 cookie = settings.pop("douyin_cookie", "")
@@ -230,12 +231,15 @@ class Handler(BaseHTTPRequestHandler):
             if method == 'POST' and path.startswith('/api/wechat/capture/'):
                 capture = self.server.wechat_capture
                 if path == '/api/wechat/capture/start':
-                    return self._reply(200, capture.start(body.get('bridge_api', 'http://127.0.0.1:2022'),
-                        managed=body.get('managed') is True, consent=body.get('consent') is True))
+                    return self._reply(200, capture.request('start', body.get('bridge_api', 'http://127.0.0.1:2022'),
+                        managed=body.get('managed') is True, consent=body.get('consent') is True,
+                        auto_import=body.get('auto_import') is not False))
                 if path == '/api/wechat/capture/stop':
-                    return self._reply(200, capture.stop())
+                    return self._reply(200, capture.request('stop'))
                 if path == '/api/wechat/capture/stop-bridge':
-                    return self._reply(200, capture.stop_bridge())
+                    return self._reply(200, capture.request('stop-bridge'))
+                if path == '/api/wechat/capture/remove-certificate':
+                    return self._reply(200, capture.request('remove-certificate'))
                 if path == '/api/wechat/capture/add':
                     return self._reply(200, capture.add(body.get('candidate_id')))
                 if path == '/api/wechat/capture/check':

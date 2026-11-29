@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import ssl
 import sys
 import tempfile
 import time
@@ -27,6 +28,38 @@ from livewatch.wechat_runtime import (WechatRuntime, RuntimeErrorSafe, Certifica
 
 class CertificateApiChecks(unittest.TestCase):
     fingerprint = '0123456789ABCDEF0123456789ABCDEF01234567'
+
+    def test_certificate_info_checks_private_key_match_and_validity(self):
+        from unittest.mock import Mock
+        details = {'subject': ((('commonName', 'LiveWatch-' + 'a' * 32),),),
+                   'notBefore': 'Nov 28 00:00:00 2026 GMT', 'notAfter': 'Nov 28 00:00:00 2028 GMT'}
+        context = Mock()
+        with patch('livewatch.wechat_runtime.ssl._ssl._test_decode_cert', return_value=details), \
+                patch('livewatch.wechat_runtime.ssl.SSLContext', return_value=context):
+            info = WindowsIntegration.certificate_info(Path('owned.pem'), Path('owned.key'))
+            self.assertLess(info['not_before'], info['expires'])
+            self.assertEqual(info['name'], details['subject'][0][0][1])
+            context.load_cert_chain.assert_called_once()
+            self.assertEqual(context.load_cert_chain.call_args.args, ('owned.pem', 'owned.key'))
+            context.load_cert_chain.side_effect = ssl.SSLError('KEY_VALUES_MISMATCH')
+            with self.assertRaisesRegex(RuntimeErrorSafe, '证书或私钥无效'):
+                WindowsIntegration.certificate_info(Path('owned.pem'), Path('wrong.key'))
+
+    def test_certificate_info_rejects_foreign_subject(self):
+        from unittest.mock import Mock
+        details = {'subject': ((('commonName', 'Other-CA'),),)}
+        with patch('livewatch.wechat_runtime.ssl._ssl._test_decode_cert', return_value=details), \
+                patch('livewatch.wechat_runtime.ssl.SSLContext', return_value=Mock()):
+            with self.assertRaisesRegex(RuntimeErrorSafe, '证书或私钥无效'):
+                WindowsIntegration.certificate_info(Path('foreign.pem'), Path('foreign.key'))
+
+    def test_install_waits_for_human_and_reports_unfinished_confirmation(self):
+        with patch.object(WindowsIntegration, '_run') as run:
+            WindowsIntegration().certificate_add(Path('fixture.crt'))
+            run.assert_called_once_with('certutil.exe', ['-user', '-addstore', 'Root', 'fixture.crt'], timeout=120)
+        with patch.object(WindowsIntegration, '_run', side_effect=RuntimeErrorSafe('timeout')):
+            with self.assertRaisesRegex(RuntimeErrorSafe, '2 分钟'):
+                WindowsIntegration().certificate_add(Path('fixture.crt'))
 
     def crypt(self, present=True, deleted=True):
         class Function:
@@ -140,7 +173,7 @@ class FakeProcess:
 class FakeWindows:
     def __init__(self):
         self.registry = {'ProxyEnable': [1, 4], 'ProxyServer': ['127.0.0.1:7890', 1],
-            'ProxyOverride': ['localhost;company.internal', 1], 'AutoConfigURL': ['http://config.invalid/proxy.pac', 1],
+            'ProxyOverride': ['localhost;company.internal', 1], 'AutoConfigURL': None,
             'AutoDetect': None}
         self.original = copy.deepcopy(self.registry)
         self.events = []
@@ -152,10 +185,15 @@ class FakeWindows:
         self.fail_write = None
         self.fail_notify = False
         self.process = None
+        self.certificate_name = ''
+        self.certificate_expires = time.time() + 86400
+        self.auto_proxy_enabled = None
 
     def lock(self, path): return FakeLock()
     def secure_directory(self, path): self.events.append('acl')
     def registry_read(self): return copy.deepcopy(self.registry)
+    def automatic_proxy_enabled(self):
+        return bool(self.registry.get('AutoConfigURL')) if self.auto_proxy_enabled is None else self.auto_proxy_enabled
     def listener_pid(self, port): return self.ports.get(port)
     def create_job(self): return FakeLock()
     def assign_job(self, job, process): pass
@@ -183,6 +221,11 @@ class FakeWindows:
             self.process.terminate()
 
     def certificate_present(self, fingerprint): return fingerprint in self.certificates
+
+    def certificate_info(self, cert, key):
+        if key.read_text() != 'fake key':
+            raise RuntimeErrorSafe('invalid private key')
+        return {'name': self.certificate_name, 'not_before': 0, 'expires': self.certificate_expires}
 
     def certificate_add(self, path):
         import ssl
@@ -225,7 +268,8 @@ class FakeRuntime(WechatRuntime):
             cert, key = directory / 'test.pem', directory / 'test.key'
             # A dummy PEM is enough to verify fingerprint ownership plumbing;
             # tests never put this fixture in a real certificate store.
-            cert.write_text('-----BEGIN CERTIFICATE-----\n' + base64.b64encode(b'fake local certificate').decode() + '\n-----END CERTIFICATE-----\n')
+            self.system.certificate_name = data['name']
+            cert.write_text('-----BEGIN CERTIFICATE-----\n' + base64.b64encode(data['name'].encode()).decode() + '\n-----END CERTIFICATE-----\n')
             key.write_text('fake key')
             return {'config': {'cert': {'file': str(cert), 'key': str(key)}}}
         if path == '/api/proxy/config':
@@ -256,10 +300,18 @@ class RuntimeChecks(unittest.TestCase):
         self.runtime._release()
         self.temp.cleanup()
 
+    def mark_legacy_temporary_certificate(self):
+        self.runtime.state.pop('certificate_persistent', None)
+        self.runtime._save()
+        self.runtime.certificate_path.unlink()
+
     def test_full_lifecycle_and_cleanup_order(self):
         state = self.runtime.start(self.script)
         self.assertTrue(state['running'])
-        self.assertEqual(self.system.registry, PROXY_VALUES)
+        self.assertEqual(self.system.registry, self.system.original | self.runtime.state['proxy_applied'])
+        self.assertEqual(self.system.registry['ProxyEnable'], [0, 4])
+        self.assertEqual(self.system.registry['ProxyServer'], self.system.original['ProxyServer'])
+        self.assertEqual(self.system.registry['AutoConfigURL'][0], self.runtime.pac_server.url)
         self.assertEqual(len(self.system.certificates), 1)
         config = json.loads(self.runtime.config_path.read_text())
         self.assertFalse(config['proxy']['enabled'])
@@ -268,19 +320,122 @@ class RuntimeChecks(unittest.TestCase):
         before = len(self.system.events)
         self.assertFalse(self.runtime.stop()['running'])
         self.assertEqual(self.system.registry, self.system.original)
-        self.assertEqual(self.system.certificates, set())
+        self.assertEqual(len(self.system.certificates), 1)
         self.assertFalse(self.runtime.journal_path.exists())
         self.assertFalse((self.runtime.workdir / 'wx_video_download.pid').exists())
         events = self.system.events[before:]
         self.assertLess(events.index('notify'), events.index('api:/api/service/stop'))
         self.assertLess(events.index('api:/api/service/stop'), events.index('terminate'))
-        self.assertLess(events.index('terminate'), events.index('cert:remove'))
+        self.assertNotIn('cert:remove', events)
+        self.assertTrue(self.runtime.certificate_path.exists())
 
     def test_duplicate_start_is_idempotent(self):
         self.runtime.start(self.script)
         self.runtime.start(self.script)
         self.assertEqual(self.system.events.count('spawn'), 1)
         self.runtime.stop()
+
+    def test_normal_restarts_reuse_one_certificate_without_store_writes(self):
+        self.runtime.start(self.script)
+        fingerprint = next(iter(self.system.certificates))
+        self.runtime.stop()
+        restarted = FakeRuntime(self.root, bundle_root=self.root, system=self.system)
+        restarted.start(self.script)
+        self.assertEqual(self.system.certificates, {fingerprint})
+        self.assertEqual(self.system.events.count('cert:add'), 1)
+        self.assertEqual(self.system.events.count('api:/api/proxy/certificate/generate'), 1)
+        self.assertNotIn('cert:remove', self.system.events)
+        restarted.stop()
+
+    def test_explicit_removal_stops_proxy_before_certificate_and_clears_identity(self):
+        self.runtime.start(self.script)
+        before = len(self.system.events)
+        result = self.runtime.remove_certificate()
+        events = self.system.events[before:]
+        self.assertLess(events.index('notify'), events.index('cert:remove'))
+        self.assertLess(events.index('terminate'), events.index('cert:remove'))
+        self.assertEqual(self.system.registry, self.system.original)
+        self.assertEqual(self.system.certificates, set())
+        self.assertFalse(result['certificate_retained'])
+        self.assertFalse(self.runtime.certificate_path.exists())
+        self.assertFalse((self.runtime.workdir / 'certs' / 'test.key').exists())
+        self.runtime.start(self.script)
+        self.assertEqual(self.system.events.count('cert:add'), 2)
+        self.runtime.stop()
+
+    def test_cancelled_explicit_removal_is_retryable_without_automatic_prompts(self):
+        self.runtime.start(self.script)
+        with patch.object(self.system, 'certificate_remove', side_effect=CertificateConfirmationPending('Windows confirmation pending')):
+            with self.assertRaises(CertificateConfirmationPending):
+                self.runtime.remove_certificate()
+        self.assertFalse(self.runtime.journal_path.exists())
+        self.assertEqual(self.system.registry, self.system.original)
+        self.assertTrue(json.loads(self.runtime.certificate_path.read_text())['remove_pending'])
+        recovered = FakeRuntime(self.root, bundle_root=self.root, system=self.system)
+        with patch.object(self.system, 'certificate_remove', side_effect=AssertionError('No automatic prompt')):
+            recovered.recover()
+            with self.assertRaisesRegex(RuntimeErrorSafe, '等待移除'):
+                recovered.start(self.script)
+        recovered.remove_certificate()
+        self.assertEqual(self.system.certificates, set())
+        self.assertFalse(recovered.certificate_path.exists())
+
+    def test_removed_trust_is_reinstalled_only_when_capture_is_started(self):
+        self.runtime.start(self.script)
+        self.runtime.stop()
+        self.system.certificates.clear()
+        self.runtime.recover()
+        self.assertEqual(self.system.events.count('cert:add'), 1)
+        self.runtime.start(self.script)
+        self.assertEqual(self.system.events.count('cert:add'), 2)
+        self.assertEqual(self.system.events.count('api:/api/proxy/certificate/generate'), 1)
+        self.runtime.stop()
+
+    def test_expired_saved_certificate_is_rejected_without_rotation_or_proxy(self):
+        self.runtime.start(self.script)
+        self.runtime.stop()
+        self.system.certificate_expires = time.time() - 1
+        before = len(self.system.events)
+        with self.assertRaisesRegex(RuntimeErrorSafe, '过期'):
+            self.runtime.start(self.script)
+        events = self.system.events[before:]
+        self.assertNotIn('cert:add', events)
+        self.assertNotIn('cert:remove', events)
+        self.assertFalse(any(item.startswith('registry:') for item in events))
+        self.runtime.remove_certificate()
+        self.assertEqual(self.system.certificates, set())
+
+    def test_replaced_private_key_is_never_used_or_deleted(self):
+        self.runtime.start(self.script)
+        self.runtime.stop()
+        key = self.runtime.workdir / 'certs' / 'test.key'
+        key.write_text('replacement key')
+        with self.assertRaisesRegex(RuntimeErrorSafe, 'invalid private key'):
+            self.runtime.start(self.script)
+        self.assertEqual(self.system.events.count('cert:add'), 1)
+        self.runtime.remove_certificate()
+        self.assertEqual(key.read_text(), 'replacement key')
+        self.assertEqual(self.system.certificates, set())
+
+    def test_modified_fingerprint_cannot_reuse_existing_certificate(self):
+        self.runtime.start(self.script)
+        self.runtime.stop()
+        cert = self.runtime.workdir / 'certs' / 'test.pem'
+        cert.write_text('-----BEGIN CERTIFICATE-----\n' + base64.b64encode(b'changed cert').decode() + '\n-----END CERTIFICATE-----\n')
+        with self.assertRaisesRegex(RuntimeErrorSafe, '所属记录不一致'):
+            self.runtime.start(self.script)
+        self.assertEqual(self.system.events.count('cert:add'), 1)
+        self.runtime.remove_certificate()
+        self.assertTrue(cert.exists(), 'do not delete a replaced file')
+
+    def test_corrupt_ownership_record_never_removes_an_unrelated_root(self):
+        self.runtime.start(self.script)
+        self.runtime.stop()
+        self.runtime.certificate_path.write_text('{"version": 1, "fingerprint": "bad"}')
+        with self.assertRaisesRegex(RuntimeErrorSafe, '证书记录无效'):
+            self.runtime.remove_certificate()
+        self.assertNotIn('cert:remove', self.system.events)
+        self.assertEqual(len(self.system.certificates), 1)
 
     def test_unrelated_port_is_not_adopted(self):
         self.system.ports[2022] = 9000
@@ -348,22 +503,64 @@ class RuntimeChecks(unittest.TestCase):
     def test_changed_proxy_server_is_preserved(self):
         self.runtime.start(self.script)
         self.system.registry['ProxyServer'] = ['127.0.0.1:8888', 1]
-        current = copy.deepcopy(self.system.registry)
         self.runtime.stop()
-        self.assertEqual(self.system.registry, current)
+        self.assertEqual(self.system.registry, self.system.original | {
+            'ProxyServer': ['127.0.0.1:8888', 1], 'ProxyEnable': [0, 4]})
 
     def test_changed_individual_value_is_preserved(self):
         self.runtime.start(self.script)
         self.system.registry['AutoConfigURL'] = ['http://new.invalid/config.pac', 1]
         self.runtime.stop()
-        expected = self.system.original | {'AutoConfigURL': ['http://new.invalid/config.pac', 1]}
+        expected = self.system.original | {'AutoConfigURL': ['http://new.invalid/config.pac', 1],
+                                          'ProxyEnable': [0, 4], 'AutoDetect': [0, 4]}
         self.assertEqual(self.system.registry, expected)
+
+    def test_user_disabling_pac_without_clearing_url_does_not_reenable_old_manual_proxy(self):
+        self.runtime.start(self.script)
+        self.system.auto_proxy_enabled = False
+        self.runtime.stop()
+        self.assertEqual(self.system.registry, self.system.original | {
+            'ProxyEnable': [0, 4], 'AutoDetect': [0, 4]})
+        self.assertIsNone(self.system.registry['AutoConfigURL'], 'remove our inactive URL without enabling it')
+
+    def test_existing_automatic_routing_is_rejected_before_certificate_or_spawn(self):
+        for key, value in [('AutoConfigURL', ['http://company.invalid/config.pac', 1]), ('AutoDetect', [1, 4])]:
+            with self.subTest(key=key):
+                self.system.registry = copy.deepcopy(self.system.original)
+                self.system.registry[key] = value
+                before = copy.deepcopy(self.system.registry)
+                with self.assertRaisesRegex(RuntimeErrorSafe, '自动代理'):
+                    self.runtime.start(self.script)
+                self.assertEqual(self.system.registry, before)
+                self.assertNotIn('spawn', self.system.events)
+                self.assertNotIn('cert:add', self.system.events)
+
+    def test_legacy_global_proxy_journal_restores_original_settings(self):
+        self.runtime.start(self.script)
+        self.runtime.pac_server.close()
+        self.runtime.pac_server = None
+        self.runtime.state.pop('proxy_applied')
+        self.runtime.state['proxy_keys'] = list(PROXY_VALUES)
+        self.runtime._save()
+        self.system.registry = copy.deepcopy(PROXY_VALUES)
+        self.runtime.stop()
+        self.assertEqual(self.system.registry, self.system.original)
+
+    def test_failed_pac_save_and_restart_close_control_listener(self):
+        self.system.fail_write = 'ProxyEnable'
+        with self.assertRaises(RuntimeErrorSafe):
+            self.runtime.start(self.script)
+        self.assertIsNone(self.runtime.pac_server)
+        self.assertEqual(self.system.registry, self.system.original)
+        self.runtime.start(self.script)
+        self.runtime.stop()
+        self.assertIsNone(self.runtime.pac_server)
 
     def test_partial_registry_failure_rolls_back(self):
         self.system.fail_write = 'AutoConfigURL'
         with self.assertRaises(RuntimeErrorSafe): self.runtime.start(self.script)
         self.assertEqual(self.system.registry, self.system.original)
-        self.assertEqual(self.system.certificates, set())
+        self.assertEqual(len(self.system.certificates), 1)
         self.assertFalse(self.system.process.alive)
         self.assertFalse(self.runtime.journal_path.exists())
 
@@ -371,7 +568,7 @@ class RuntimeChecks(unittest.TestCase):
         self.system.fail_notify = True
         with self.assertRaises(RuntimeErrorSafe): self.runtime.start(self.script)
         self.assertEqual(self.system.registry, self.system.original)
-        self.assertEqual(self.system.certificates, set())
+        self.assertEqual(len(self.system.certificates), 1)
 
     def test_recovery_retries_notification_after_registry_was_restored(self):
         self.runtime.start(self.script)
@@ -388,21 +585,26 @@ class RuntimeChecks(unittest.TestCase):
         self.assertFalse(any(event.startswith('registry:') for event in events))
         self.assertFalse(recovered.journal_path.exists())
 
-    def test_uncertain_certificate_install_is_undone(self):
+    def test_uncertain_certificate_install_is_retained_and_not_repeated(self):
         self.system.fail_add = True
         with self.assertRaises(RuntimeErrorSafe): self.runtime.start(self.script)
-        self.assertEqual(self.system.certificates, set())
+        self.assertEqual(len(self.system.certificates), 1)
         self.assertNotIn('registry:ProxyServer', self.system.events)
+        self.system.fail_add = False
+        self.runtime.start(self.script)
+        self.assertEqual(self.system.events.count('cert:add'), 1)
+        self.runtime.stop()
 
     def test_api_failure_rolls_back(self):
         self.runtime.fail_api = '/api/proxy/config'
         with self.assertRaises(RuntimeErrorSafe): self.runtime.start(self.script)
-        self.assertEqual(self.system.certificates, set())
+        self.assertEqual(len(self.system.certificates), 1)
         self.assertEqual(self.system.registry, self.system.original)
         self.assertFalse(self.system.process.alive)
 
     def test_failed_cleanup_keeps_recovery_record(self):
         self.runtime.start(self.script)
+        self.mark_legacy_temporary_certificate()
         self.system.fail_remove = True
         with self.assertRaises(RuntimeErrorSafe): self.runtime.stop()
         self.assertTrue(self.runtime.journal_path.exists())
@@ -415,6 +617,7 @@ class RuntimeChecks(unittest.TestCase):
 
     def test_confirmation_timeout_keeps_journal_after_network_is_restored(self):
         self.runtime.start(self.script)
+        self.mark_legacy_temporary_certificate()
         with patch.object(self.system, 'certificate_remove', side_effect=CertificateConfirmationPending('Windows confirmation pending')):
             with self.assertRaises(CertificateConfirmationPending):
                 self.runtime.stop()
@@ -428,6 +631,7 @@ class RuntimeChecks(unittest.TestCase):
 
     def test_startup_defers_existing_certificate_after_restoring_network(self):
         self.runtime.start(self.script)
+        self.mark_legacy_temporary_certificate()
         self.runtime._watchdog_stop.set()
         self.runtime._release()
         recovered = FakeRuntime(self.root, bundle_root=self.root, system=self.system)
@@ -482,7 +686,7 @@ class RuntimeChecks(unittest.TestCase):
         self.assertFalse(self.runtime.snapshot()['running'])
         self.assertFalse(self.runtime.journal_path.exists())
         self.assertEqual(self.system.registry, self.system.original)
-        self.assertEqual(self.system.certificates, set())
+        self.assertEqual(len(self.system.certificates), 1)
         self.assertFalse((self.runtime.workdir / 'wx_video_download.pid').exists())
         self.assertIn('意外退出', self.runtime.last_error)
 
