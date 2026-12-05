@@ -1,7 +1,7 @@
 """Import opened Channels broadcasts in the background; capture is not status.
 
-The optional upstream proxy injects our user script. Only identity fields cross
-this boundary. Every actual monitoring observation is a fresh joinLive request.
+The optional upstream proxy injects our user script. Only identity and opaque
+capture-event fields cross this boundary. Monitoring still uses fresh probes.
 """
 from __future__ import annotations
 
@@ -95,6 +95,7 @@ class WechatCapture:
         self.server = None
         self.thread = None
         self.candidates = {}
+        self.promoted_captures = {}
         self.retired_sessions = {}
         self.auto_import = True
         self.task = None
@@ -316,8 +317,12 @@ class WechatCapture:
                            if now - item['_received'] < 900}
 
     def receive(self, payload, token):
-        if not isinstance(payload, dict) or set(payload) - {'object_id', 'nonce_id', 'live_id', 'username', 'nickname'}:
+        if not isinstance(payload, dict) or set(payload) - {'object_id', 'nonce_id', 'live_id', 'username', 'nickname', 'capture_id'}:
             raise ValueError('仅接收直播标识。')
+        capture_id = payload.get('capture_id', '')
+        if (not isinstance(capture_id, str) or len(capture_id) > 96
+                or any(not (char.isascii() and (char.isalnum() or char in '-_')) for char in capture_id)):
+            raise ValueError('捕获标识无效。')
         nickname = payload.get('nickname', '')
         if not isinstance(nickname, str) or len(nickname) > 160 or any(ord(c) < 32 for c in nickname):
             raise ValueError('昵称无效。')
@@ -336,19 +341,22 @@ class WechatCapture:
             if config['username']:
                 self.candidates = {key: item for key, item in self.candidates.items()
                                    if item['username'] != config['username']
-                                   or item['config'] == config}
+                                   or self._scene_key(item['config']) == self._scene_key(config)}
             existing = next((item for item in self.candidates.values()
                              if self._binding_key(item['config']) == self._binding_key(config)), None)
             key = existing['id'] if existing else secrets.token_hex(12)
             if len(self.candidates) >= 100 and not existing:
                 self.candidates.pop(next(iter(self.candidates)))
             item = dict(id=key, nickname=nickname.strip(), username=config['username'],
-                        live_id=config['live_id'], config=config,
+                        live_id=config['live_id'], config=config, capture_id=capture_id,
                         captured_at=datetime.now(timezone.utc).isoformat(timespec='seconds'),
                         _received=time.monotonic())
             self.candidates[key] = item
             if self.auto_import:
-                result = self._import(item)
+                # Legacy scripts have no event ID. Treat a newly discovered
+                # candidate or a quiet minute as a new visit, never each retry.
+                legacy_visit = not capture_id and (existing is None or item['_received'] - existing['_received'] >= 60)
+                result = self._import(item, promote=legacy_visit)
                 item['room_id'] = result['room']['id']
             return item
 
@@ -361,10 +369,13 @@ class WechatCapture:
             item = self.candidates.get(candidate_id) if isinstance(candidate_id, str) else None
             if not item:
                 raise ValueError('候选已过期或已停止捕获，请在微信直播中重新捕获。')
-            return self._import(item)
+            return self._import(item, promote=True)
 
-    def _import(self, item):
+    def _import(self, item, promote=False):
         config = dict(item['config'])
+        capture_id = item.get('capture_id', '')
+        capture_key = (capture_id, self._scene_key(config)) if capture_id else None
+        new_capture = capture_key is not None and capture_key not in self.promoted_captures
         identity = config['username'] or ('session:' + config['live_id'])
         room_input = 'wx:' + identity
         # Capture carries identity only. A successful import does not assert a
@@ -415,13 +426,21 @@ class WechatCapture:
                 room = self.store.add_room(dict(platform='wechat', room_input=room_input,
                     nickname=item['nickname'], monitor_enabled=True, record_enabled=False,
                     transfer_options={'wechat_bridge': config}))
+            promoted = existing is not None and (changed or promote or new_capture)
+            if promoted:
+                self.store.promote_room(room['id'])
             if changed:
                 self.engine.room_changed(room['id'])
                 self.engine.refresh([room['id']])
+        if capture_key is not None:
+            self.promoted_captures[capture_key] = True
+            while len(self.promoted_captures) > 2048:
+                self.promoted_captures.pop(next(iter(self.promoted_captures)))
         item['room_id'] = room['id']
-        if changed:
+        if changed or promoted:
             with self.status_lock:
-                self.task_status['imported_count'] += 1
+                if changed:
+                    self.task_status['imported_count'] += 1
                 self.task_status['last_imported'] = dict(nickname=room['nickname'], room_id=room['id'],
                     updated=existing is not None, at=datetime.now(timezone.utc).isoformat(timespec='microseconds'))
         self._status(error='')

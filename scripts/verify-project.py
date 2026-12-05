@@ -158,7 +158,8 @@ class RestorationChecks(unittest.TestCase):
         backend.start()
         self.assertEqual(backend.json("GET", "/api/health")["version"], "2.8.0")
         for path, mime in [("/", "text/html"), ("/app.js", "text/javascript"),
-                           ("/style.css", "text/css")]:
+                           ("/style.css", "text/css"), ("/input-actions.js", "text/javascript"),
+                           ("/input-actions.css", "text/css")]:
             status, headers, body = backend.request("GET", path)
             self.assertEqual(status, 200, path)
             self.assertIn(mime, headers["Content-Type"])

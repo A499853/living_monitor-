@@ -6,6 +6,9 @@
   if (previous?.endpoint === endpoint) return;
   if (previous?.stop) previous.stop();
   const sessions = new Map();
+  const pageId = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID() : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+  let activeScene = '', captureSerial = 0, captureId = '';
   let stopped = false, timer = null, wx = null, initializing = 0, busy = false;
   const control = {endpoint, stop() {stopped = true; clearTimeout(timer);}};
   window.__liveWatchCapture = control;
@@ -17,8 +20,15 @@
   }
   function current() {
     const [error, profile, live] = wx.check_live_existing({silence: true});
+    // WXU keeps the selected profile even when no live data is available.
+    // A real non-live feed ends the visit; missing/joining data does not.
+    const mediaType = profile?.objectDesc?.mediaType;
+    if (identifier(profile?.id) && Number.isInteger(mediaType) && mediaType > 0 && mediaType !== 9) {
+      activeScene = '';
+      return null;
+    }
     if (error || !profile || !live || !live.liveInfo) return null;
-    if (profile.objectDesc?.mediaType !== 9) return null;
+    if (mediaType !== 9) return null;
     const contact = profile.contact || profile.anchorContact || {};
     const data = {
       object_id: identifier(profile.id), nonce_id: profile.objectNonceId || '',
@@ -29,11 +39,17 @@
     return data.object_id && data.nonce_id && data.live_id ? data : null;
   }
   async function inspect() {
-    if (stopped || busy || !wx) return;
+    if (stopped || !wx) return;
     let payload;
     try {payload = current();} catch (_) {return;}
-    if (!payload) return;
-    const key = JSON.stringify([payload.object_id, payload.live_id, payload.username]);
+    if (!payload || busy) return;
+    const scene = JSON.stringify([payload.object_id, payload.live_id]);
+    if (scene !== activeScene) {
+      activeScene = scene;
+      captureId = pageId + '-' + (++captureSerial);
+    }
+    payload.capture_id = captureId;
+    const key = JSON.stringify([captureId, payload.username]);
     let state = sessions.get(key);
     if (!state) {
       state = {attempts: 0, done: false, retryAt: 0};

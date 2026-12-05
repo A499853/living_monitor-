@@ -612,6 +612,91 @@ class CaptureLifecycleChecks(unittest.TestCase):
                 engine.close()
                 store.close()
 
+    def test_recapture_promotes_within_status_group_without_reset_or_retry_churn(self):
+        with tempfile.TemporaryDirectory(prefix='livewatch-wechat-promote-') as directory:
+            store = Store(directory)
+            engine = Engine(store, providers=object())
+            capture = WechatCapture(directory, store, engine)
+            try:
+                capture.start('http://127.0.0.1:2022')
+                token = capture.server.capture_token
+                payload = {'object_id': OBJECT, 'nonce_id': 'nonce', 'live_id': SESSION,
+                           'username': USERNAME, 'nickname': '重新捕获测试', 'capture_id': 'page-one-1'}
+                with patch.object(engine, 'room_changed', wraps=engine.room_changed) as changed, \
+                        patch.object(engine, 'refresh', wraps=engine.refresh) as refresh:
+                    rid = capture.receive(payload, token)['room_id']
+                    other = store.add_room(dict(platform='wechat', room_input='other-room', monitor_enabled=True))
+                    disabled = store.add_room(dict(platform='wechat', room_input='disabled-room', monitor_enabled=False))
+                    engine._state(other).update(confirmed_live=True, live_status='live')
+                    engine.states[rid].update(confirmed_live=True, live_status='live')
+                    self.assertEqual([r['id'] for r in engine.snapshot()['rooms']], [other['id'], rid, disabled['id']])
+                    capture.receive(payload, token)
+                    self.assertEqual(engine.snapshot()['rooms'][0]['id'], other['id'], 'a delivery retry must not steal the top')
+                    reopened = dict(payload, capture_id='page-two-1')
+                    capture.receive(reopened, token)
+                    self.assertEqual([r['id'] for r in engine.snapshot()['rooms']], [rid, other['id'], disabled['id']])
+                    rank = store.get_room(rid)['sort_order']
+                    store.promote_room(other['id'])
+                    for _ in range(4):
+                        capture.receive(reopened, token)
+                        capture.receive(payload, token)
+                        capture.receive(dict(reopened, nonce_id='fresh-nonce', nickname='新昵称'), token)
+                    self.assertEqual(store.get_room(rid)['sort_order'], rank)
+                    self.assertEqual(engine.snapshot()['rooms'][0]['id'], other['id'])
+                    self.assertEqual(changed.call_count, 1)
+                    self.assertEqual(refresh.call_count, 1)
+                    self.assertEqual(capture.summary()['imported_count'], 1)
+                    capture.receive(dict(reopened, object_id='777', live_id='888'), token)
+                    self.assertEqual(store.list_rooms()[0]['id'], rid, 'new broadcast bindings also promote')
+                    self.assertEqual(changed.call_count, 2)
+                    self.assertEqual(refresh.call_count, 2)
+                    self.assertEqual(len(store.list_rooms()), 3)
+                    with self.assertRaisesRegex(ValueError, '新的直播场次'):
+                        capture.receive(dict(payload, capture_id='old-scene-page'), token)
+            finally:
+                capture.close()
+                engine.close()
+                store.close()
+
+    def test_manual_and_legacy_recapture_promote_without_changing_monitor_settings(self):
+        with tempfile.TemporaryDirectory(prefix='livewatch-wechat-legacy-promote-') as directory:
+            store = Store(directory)
+            engine = Engine(store, providers=object())
+            capture = WechatCapture(directory, store, engine)
+            try:
+                capture.start('http://127.0.0.1:2022')
+                token = capture.server.capture_token
+                payload = {'object_id': OBJECT, 'nonce_id': 'nonce', 'live_id': SESSION,
+                           'username': USERNAME, 'nickname': '兼容导入'}
+                first = capture.receive(payload, token)
+                rid = first['room_id']
+                store.update_room(rid, {'monitor_enabled': False, 'record_enabled': True})
+                other = store.add_room(dict(platform='wechat', room_input='other-room', monitor_enabled=False))
+                capture.receive(payload, token)
+                self.assertEqual(store.list_rooms()[0]['id'], other['id'])
+                capture.candidates[first['id']]['_received'] -= 61
+                with patch.object(engine, 'room_changed', wraps=engine.room_changed) as changed, \
+                        patch.object(engine, 'refresh', wraps=engine.refresh) as refresh:
+                    capture.receive(payload, token)
+                    self.assertEqual(store.list_rooms()[0]['id'], rid)
+                    store.promote_room(other['id'])
+                    capture.auto_import = False
+                    candidate = capture.receive(payload, token)
+                    self.assertEqual(store.list_rooms()[0]['id'], other['id'])
+                    capture.add(candidate['id'])
+                    self.assertEqual(store.list_rooms()[0]['id'], rid)
+                    self.assertFalse(store.get_room(rid)['monitor_enabled'])
+                    self.assertTrue(store.get_room(rid)['record_enabled'])
+                    changed.assert_not_called()
+                    refresh.assert_not_called()
+                for invalid in (True, [], 'x' * 97, 'bad value', '\n', '中文'):
+                    with self.subTest(capture_id=invalid), self.assertRaisesRegex(ValueError, '捕获标识'):
+                        capture.receive(dict(payload, capture_id=invalid), token)
+            finally:
+                capture.close()
+                engine.close()
+                store.close()
+
     def test_async_start_requires_consent_and_polling_remains_responsive(self):
         from livewatch.server import LocalServer
         with tempfile.TemporaryDirectory(prefix='livewatch-wechat-async-') as directory:

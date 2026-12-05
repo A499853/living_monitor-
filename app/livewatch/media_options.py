@@ -3,6 +3,8 @@ from pathlib import Path, PureWindowsPath
 import os
 import re
 
+from .recording_paths import recording_room_directory
+
 QUALITY_ORDER = ('origin', 'blue', 'ultra', 'high', 'standard', 'low', 'other', 'unknown')
 QUALITY_PREFERENCES = ('below_origin_1', 'below_origin_2', *QUALITY_ORDER)
 
@@ -57,3 +59,14 @@ def recording_directory(root, settings, room=None):
     if not path.is_absolute():
         path = Path(root) / path
     return path.absolute()
+
+
+def room_recording_directory(root, settings, room, record_path=''):
+    """Open actual recordings after a rename or destination change when available."""
+    if record_path:
+        output = Path(record_path)
+        if not output.is_absolute():
+            output = Path(root) / output
+        if output.parent.is_dir():
+            return output.parent.absolute()
+    return recording_directory(root, settings, room) / recording_room_directory(room)

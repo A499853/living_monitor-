@@ -297,6 +297,39 @@ internal sealed class MainWindow : Form
 				}
 				break;
 			}
+			case "clipboard-read":
+			{
+				string requestId = message.ContainsKey("request_id") ? Convert.ToString(message["request_id"]) : "";
+				if (requestId.Length == 0 || requestId.Length > 64)
+				{
+					break;
+				}
+				string clipboardText = "", clipboardError = "";
+				try
+				{
+					clipboardText = Clipboard.ContainsText() ? Clipboard.GetText() : "";
+					if (clipboardText.Length > 1048576)
+					{
+						clipboardText = "";
+						clipboardError = "剪贴板内容过长，请分批粘贴。";
+					}
+				}
+				catch (System.Runtime.InteropServices.ExternalException)
+				{
+					clipboardError = "剪贴板正被其他程序占用，请重试或按 Ctrl+V 粘贴。";
+				}
+				if (!view.IsDisposed && view.CoreWebView2 != null)
+				{
+					view.CoreWebView2.PostWebMessageAsJson(new JavaScriptSerializer().Serialize(new
+					{
+						@event = "clipboard-read-result",
+						request_id = requestId,
+						text = clipboardText,
+						error = clipboardError
+					}));
+				}
+				break;
+			}
 			case "choose-recording-directory":
 			{
 				string requestId = message.ContainsKey("request_id") ? Convert.ToString(message["request_id"]) : "";

@@ -16,7 +16,7 @@ from .avatar import AvatarCache
 from .auth import cookie_is_authorized, authorization_status
 from .providers import _douyin_input, ProbeError
 from .playback import Playback
-from .media_options import recording_directory
+from .media_options import recording_directory, room_recording_directory
 from .transfer import batch_payloads, decode_import, export_rooms
 from .wechat_capture import WechatCapture
 
@@ -171,7 +171,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._reply(200, {"room": room,"streams":streams,"room_url":room_url,
                                          "source_refresh_pending":bool(runtime.get("source_refresh_pending")),
                                          "last_check_finished_at":runtime.get("last_check_finished_at", "")})
-            static = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"), "/style.css": ("style.css", "text/css; charset=utf-8")}
+            static = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"), "/style.css": ("style.css", "text/css; charset=utf-8"),
+                      "/input-actions.js": ("input-actions.js", "text/javascript; charset=utf-8"), "/input-actions.css": ("input-actions.css", "text/css; charset=utf-8")}
             if path in static:
                 filename, mime = static[path]
                 content = (self.server.web / filename).read_bytes()
@@ -331,8 +332,19 @@ class Handler(BaseHTTPRequestHandler):
                 kind = body.get("kind")
                 if kind not in ("video", "logs", "time_begin_over"):
                     raise ValueError("目录无效。")
-                room=self.server.store.get_room(body['room_id']) if kind=='video' and body.get('room_id') else None
-                folder = recording_directory(self.server.root,self.server.store.get_settings(),room) if kind=='video' else self.server.root / kind
+                room_id = body.get('room_id')
+                if room_id is not None and (kind != 'video' or not isinstance(room_id, str) or not room_id):
+                    raise ValueError("直播间选择无效。")
+                if kind == 'video':
+                    settings = self.server.store.get_settings()
+                    if room_id:
+                        room = self.server.store.get_room(room_id)
+                        runtime = next((item for item in self.server.engine.snapshot().get('rooms', []) if item['id'] == room_id), {})
+                        folder = room_recording_directory(self.server.root, settings, room, runtime.get('record_path', ''))
+                    else:
+                        folder = recording_directory(self.server.root, settings)
+                else:
+                    folder = self.server.root / kind
                 folder.mkdir(parents=True, exist_ok=True)
                 if os.name == "nt":
                     os.startfile(str(folder))

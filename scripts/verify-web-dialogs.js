@@ -14,7 +14,7 @@ const errors=[];
    const url=new URL(route.request().url());
    if(url.pathname.startsWith("/api/"))return route.fulfill({status:200,contentType:"application/json",body:JSON.stringify({rooms:[],settings:{sound_enabled:false},events:[],auth:{douyin_authorized:true},monitor:{},maintenance:{},ffmpeg_available:true})});
    const file=url.pathname==="/"?"index.html":url.pathname.slice(1);
-   if(["index.html","style.css","app.js"].includes(file))return route.fulfill({status:200,contentType:file.endsWith(".css")?"text/css":file.endsWith(".js")?"text/javascript":"text/html",body:fs.readFileSync(path.join(web,file),"utf8").replace("__API_TOKEN__","fixture")});
+   if(["index.html","style.css","app.js","input-actions.js","input-actions.css"].includes(file))return route.fulfill({status:200,contentType:file.endsWith(".css")?"text/css":file.endsWith(".js")?"text/javascript":"text/html",body:fs.readFileSync(path.join(web,file),"utf8").replace("__API_TOKEN__","fixture")});
    return route.abort();
   });
   await page.goto("http://127.0.0.1:58124/");await page.waitForFunction(()=>typeof settings==="function");
